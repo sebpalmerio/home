@@ -1,0 +1,89 @@
+# Ignore everything by default. This repo mirrors selected home-directory files,
+# so new local state should not be tracked unless explicitly allowlisted below.
+*
+
+# Root docs and manifests
+!README.md
+!Brewfile
+!.gitignore
+!.gitignore.global
+!.gitconfig
+!.zprofile
+!.zshrc
+!.zsh-plugins.txt
+!.vscode-extensions.txt
+!.tmux.conf
+!.kubectl.aliases
+!.amazon.aliases
+!.amazon.env
+!.aws
+!.aws/config
+
+# Scripts
+!bin
+!bin/setup
+!bin/**/*.sh
+!bin/install-home.sh
+!bin/ada
+!bin/aws
+!bin/aws_account
+!bin/assume_role
+
+# Agent config and shared skills
+!.agents
+!.agents/skills
+!.agents/skills/**
+!.claude
+!.claude/.mcp.json
+!.claude/CLAUDE.md
+!.claude/settings.json
+!.claude/statusline.sh
+!.codex
+!.codex/config.toml
+
+# App config
+!.config
+!.config/Code
+!.config/Code/User
+!.config/Code/User/settings.json
+!.config/Code/User/keybindings.json
+!.config/gh
+!.config/gh/config.yml
+!.config/ghostty
+!.config/ghostty/config
+!.config/starship.toml
+
+# Never track secrets or machine auth, even when nested under allowlisted dirs.
+**/auth.json
+**/hosts.yml
+**/*token*
+**/*secret*
+**/*credential*
+**/*credentials*
+**/*private*
+**/*.pem
+**/*.key
+**/.env
+**/*.env
+!.amazon.env
+
+# Runtime state, histories, and caches.
+**/History/**
+**/globalStorage/**
+**/workspaceStorage/**
+**/sessions/**
+**/archived_sessions/**
+**/logs/**
+**/cache/**
+**/Cache/**
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal
+**/.DS_Store
+
+# Generated/local artifacts.
+**/__pycache__/**
+**/*.pyc
+**/node_modules/**
+**/.venv/**
+**/.worktrees/**

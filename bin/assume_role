@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  printf 'usage: assume_role ROLE_ARN [SESSION_NAME]\n' >&2
+  exit 2
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'assume_role: jq is required\n' >&2
+  exit 1
+fi
+
+role_arn="$1"
+session_name="${2:-${USER:-assume-role}}"
+credentials_file="$HOME/.aws/credentials"
+
+credentials="$(aws sts assume-role --role-arn "$role_arn" --role-session-name "$session_name")"
+
+access_key_id="$(printf '%s' "$credentials" | jq -r '.Credentials.AccessKeyId')"
+secret_access_key="$(printf '%s' "$credentials" | jq -r '.Credentials.SecretAccessKey')"
+session_token="$(printf '%s' "$credentials" | jq -r '.Credentials.SessionToken')"
+
+if [[ "$access_key_id" == "null" || "$secret_access_key" == "null" || "$session_token" == "null" ]]; then
+  printf 'assume_role: failed to parse credentials from aws sts assume-role output\n' >&2
+  exit 1
+fi
+
+mkdir -p "$HOME/.aws"
+tmp_file="$(mktemp)"
+chmod 600 "$tmp_file"
+cat > "$tmp_file" <<EOF
+[default]
+aws_access_key_id = $access_key_id
+aws_secret_access_key = $secret_access_key
+aws_session_token = $session_token
+EOF
+mv "$tmp_file" "$credentials_file"
+
+aws sts get-caller-identity

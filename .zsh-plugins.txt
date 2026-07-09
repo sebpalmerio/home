@@ -1,0 +1,4 @@
+fast-syntax-highlighting https://github.com/zdharma-continuum/fast-syntax-highlighting.git 3d574cc
+zsh-autosuggestions https://github.com/zsh-users/zsh-autosuggestions.git 85919cd
+zsh-completions https://github.com/zsh-users/zsh-completions.git 03bae0b
+zsh-history-substring-search https://github.com/zsh-users/zsh-history-substring-search.git 14c8d2e

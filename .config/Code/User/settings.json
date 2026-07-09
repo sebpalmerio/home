@@ -1,0 +1,22 @@
+{
+    "workbench.sideBar.location": "right",
+    "workbench.colorTheme": "Catppuccin Mocha",
+    "workbench.iconTheme": "catppuccin-mocha",
+    "catppuccin.italicComments": false,
+    "catppuccin.italicKeywords": false,
+    "catppuccin.boldKeywords": false,
+    "terminal.integrated.fontFamily": "'FiraCode Nerd Font Mono'",
+    "files.autoSave": "afterDelay",
+    "files.autoSaveDelay": 0,
+    "editor.minimap.enabled": false,
+    "explorer.confirmDragAndDrop": false,
+    "workbench.editorAssociations": {
+        "git-rebase-todo": "default"
+    },
+    "security.promptForLocalFileProtocolHandling": false,
+    "explorer.confirmDelete": false,
+    "security.workspace.trust.untrustedFiles": "open",
+    "go.lintTool": "golangci-lint",
+    "go.lintOnSave": "package",
+    "go.toolsManagement.autoUpdate": true
+}

@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+
+aws sts get-caller-identity --query "Account" --output text

@@ -1,0 +1,68 @@
+alias bb='brazil-build'
+alias bbr='brazil-build release'
+alias bup='brazil ws use --package'
+alias brp='brazil ws remove --package'
+alias bws='brazil ws --sync --md'
+alias ssh-dev='ssh -t "$DEV_DESKTOP_HOST" "tmux -u -CC new -A -s main"'
+
+alias journal='/apollo/env/JournalClientCLI/bin/journal'
+
+# Git worktrees can break cr's workspace detection because the worktree path
+# may not match packageInfo. Extract the version set and pass it through.
+alias cr='command cr --vs "$(brazil ws show -f json | jq -r .version_set.name)"'
+
+instanceid() {
+  local node="${1:-}"
+  if [[ -z "$node" ]]; then
+    printf 'usage: instanceid NODE\n' >&2
+    return 2
+  fi
+
+  kubectl get node "$node" -o json | jq -r '.spec.providerID' | awk -F/ '{print $NF}'
+}
+
+ssmnode() {
+  local node="${1:-}"
+  if [[ -z "$node" ]]; then
+    printf 'usage: ssmnode NODE\n' >&2
+    return 2
+  fi
+
+  aws ssm start-session --target "$(instanceid "$node")"
+}
+
+ssmportforward() {
+  local node="${1:-}"
+  local remote_port="${2:-1234}"
+  local local_port="${3:-$remote_port}"
+  if [[ -z "$node" ]]; then
+    printf 'usage: ssmportforward NODE [REMOTE_PORT] [LOCAL_PORT]\n' >&2
+    return 2
+  fi
+
+  aws ssm start-session \
+    --target "$(instanceid "$node")" \
+    --document-name AWS-StartPortForwardingSession \
+    --parameters "{\"portNumber\":[\"$remote_port\"],\"localPortNumber\":[\"$local_port\"]}"
+}
+
+ecr_login() {
+  local region="${1:-${AWS_DEFAULT_REGION:-us-west-2}}"
+  local account="${2:-$(aws_account)}"
+  aws ecr get-login-password --region "$region" |
+    docker login --username AWS --password-stdin "$account.dkr.ecr.$region.amazonaws.com"
+}
+
+aws_login() {
+  local account="${1:-$(aws_account)}"
+  local role="${2:-${AWS_ACCOUNT_ROLE:-Admin}}"
+  local url="https://isengard.amazon.com/federate?account=$account&role=$role"
+
+  if command -v open >/dev/null 2>&1; then
+    open "$url"
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url"
+  else
+    printf '%s\n' "$url"
+  fi
+}

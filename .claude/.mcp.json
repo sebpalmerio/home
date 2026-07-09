@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "builder-mcp": {
+      "type": "stdio",
+      "command": "bash",
+      "args": [
+        "-lc",
+        "exec \"$HOME/.toolbox/bin/builder-mcp\""
+      ]
+    }
+  }
+}
