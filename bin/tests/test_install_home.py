@@ -143,5 +143,11 @@ class LocalInstructionsTest(InstallerTest):
             self.assertEqual(subprocess.run(["git", "-C", ROOT, "check-ignore", "-q", path]).returncode, 0, path)
 
 
+class RexConfigTest(InstallerTest):
+    def test_key_bindings_are_installed(self):
+        self.run_installer("install_configs")
+        self.assertEqual(read(self.home, ".config", "rex", "init.lua"), read(ROOT, ".config", "rex", "init.lua"))
+
+
 if __name__ == "__main__":
     unittest.main()

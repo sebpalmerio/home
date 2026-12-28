@@ -1,0 +1,5 @@
+-- Migrated from ~/.tmux.conf (prefix ctrl+space)
+rex.bind("ctrl+space>ctrl+space", "pane.send_key", { key = "ctrl+space" })
+rex.bind("ctrl+space>d", "pane.split", { direction = "right" })
+rex.bind("ctrl+space>shift+d", "pane.split", { direction = "down" })
+rex.bind("ctrl+space>w", "pane.close")

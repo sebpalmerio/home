@@ -552,10 +552,8 @@ class RenderTest(unittest.TestCase):
             self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertTrue(b"mxfile" in data or b"zTXt" in data or b"tEXt" in data,
                             "diagram XML embedded")
-            if shutil.which("sips"):
-                preview = os.path.join(d, "store-architecture.preview.png")
-                out = subprocess.run(["sips", "-g", "pixelWidth", preview], capture_output=True, text=True)
-                self.assertIn("pixelWidth: 800", out.stdout)
+            with open(os.path.join(d, "store-architecture.preview.png"), "rb") as f:
+                self.assertEqual(int.from_bytes(f.read(20)[16:], "big"), 800, "preview width")
             entry = load_json(os.path.join(d, "diagrams.json"))["diagrams"][0]
             self.assertEqual(entry["png"], "store-architecture.png")
 
