@@ -82,6 +82,8 @@
 !.config/ghostty
 !.config/ghostty/config
 !.config/starship.toml
+!.config/rex
+!.config/rex/init.lua
 
 # Never track secrets or machine auth, even when nested under allowlisted dirs.
 **/auth.json

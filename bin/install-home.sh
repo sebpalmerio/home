@@ -589,6 +589,7 @@ install_configs() {
   install_file "$REPO_DIR/.aws/config" "$HOME/.aws/config"
   install_file "$REPO_DIR/.config/starship.toml" "$HOME/.config/starship.toml"
   install_file "$REPO_DIR/.config/ghostty/config" "$HOME/.config/ghostty/config"
+  install_file "$REPO_DIR/.config/rex/init.lua" "$HOME/.config/rex/init.lua"
   install_file "$REPO_DIR/.config/gh/config.yml" "$HOME/.config/gh/config.yml"
 
   if [[ "$OS_NAME" == "Darwin" ]]; then
