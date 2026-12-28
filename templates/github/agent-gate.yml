@@ -7,7 +7,7 @@ jobs:
   agent-gate:
     runs-on: ubuntu-latest
     env:
-      AGENT_GATE_COMMIT: 26f50b77b2bbf8d74410b372bf8b3fa52d2f1a55
+      AGENT_GATE_COMMIT: 78456c3adc77bff71d76df7e414bf576e00971f8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
