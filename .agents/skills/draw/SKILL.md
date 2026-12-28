@@ -19,7 +19,7 @@ Private exemplars of the author's favorite diagrams live outside this repo at `$
 
 ## Setup
 
-- draw.io Desktop at `/Applications/draw.io.app` (CLI `Contents/MacOS/draw.io`, always called with `--no-sandbox` and `DRAWIO_DISABLE_UPDATE=true`).
+- draw.io Desktop. `draw.py` uses `$DRAWIO_BIN`, then `/Applications/draw.io.app` on macOS, then `drawio` on PATH. On Linux it runs without a display. Call the CLI with `--no-sandbox` and `DRAWIO_DISABLE_UPDATE=true`.
 - Graphviz `dot` on PATH.
 - Python venv at `~/.local/share/draw-skill/venv` with PyYAML and KubeDiagrams. Run scripts with `~/.local/share/draw-skill/venv/bin/python`.
 

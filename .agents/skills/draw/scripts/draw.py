@@ -1679,13 +1679,20 @@ def drawio_bin():
     return None
 
 
+def headless_args():
+    """Return the flags draw.io needs on Linux without a display."""
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return ["--ozone-platform=headless", "--disable-gpu"]
+    return []
+
+
 def run_drawio(args, what):
     exe = drawio_bin()
     if not exe:
         sys.exit(f"draw.py: draw.io desktop CLI not found; needed to {what}. "
                  "Install draw.io or set DRAWIO_BIN.")
     env = dict(os.environ, DRAWIO_DISABLE_UPDATE="true")
-    res = subprocess.run([exe, "--no-sandbox", *args], capture_output=True, env=env, timeout=300)
+    res = subprocess.run([exe, "--no-sandbox", *headless_args(), *args], capture_output=True, env=env, timeout=300)
     return res
 
 
@@ -1699,11 +1706,18 @@ def export_png(drawio_path, png_path):
                  + (res.stdout + res.stderr).decode(errors="replace"))
 
 
-def make_preview(png_path, preview_path):
+def make_preview(drawio_path, png_path, preview_path):
+    """Write an 800px-wide PNG with sips, or with draw.io where there is no sips."""
     sips = shutil.which("sips")
     if not sips:
-        print("draw.py: warning: 'sips' not found; skipping preview", file=sys.stderr)
-        return False
+        if os.path.exists(preview_path):
+            os.remove(preview_path)
+        res = run_drawio(["-x", "-f", "png", "--width", "800", "-o", preview_path, drawio_path], "export the preview")
+        if res.returncode != 0 or not os.path.isfile(preview_path):
+            print("draw.py: warning: preview export failed: "
+                  + (res.stdout + res.stderr).decode(errors="replace"), file=sys.stderr)
+            return False
+        return True
     res = subprocess.run([sips, "--resampleWidth", "800", png_path, "--out", preview_path],
                          capture_output=True)
     if res.returncode != 0:
@@ -1862,7 +1876,7 @@ def main(argv=None):
     if not args.no_render:
         export_png(drawio, stem + ".png")
         files["png"] = spec["id"] + ".png"
-        if make_preview(stem + ".png", stem + ".preview.png"):
+        if make_preview(drawio, stem + ".png", stem + ".preview.png"):
             files["preview"] = spec["id"] + ".preview.png"
     else:
         for key, suffix in (("png", ".png"), ("preview", ".preview.png")):
