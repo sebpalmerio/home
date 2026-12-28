@@ -1,0 +1,29 @@
+# Copy to .github/workflows/agent-gate.yml.
+name: agent-gate
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  agent-gate:
+    runs-on: ubuntu-latest
+    env:
+      AGENT_GATE_COMMIT: 26f50b77b2bbf8d74410b372bf8b3fa52d2f1a55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Fetch agent-gate
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/agent-gate" \
+            "https://raw.githubusercontent.com/sebpalmerio/home/$AGENT_GATE_COMMIT/bin/agent-gate"
+      - name: Run agent-gate
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: python3 "$RUNNER_TEMP/agent-gate" ci --base "$BASE"

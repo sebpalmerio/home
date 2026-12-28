@@ -1,0 +1,35 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit",
+      "Edit(//**)",
+      "Write",
+      "NotebookEdit",
+      "MultiEdit",
+      "Bash(tee:*)",
+      "Bash(rm:*)",
+      "Bash(mv:*)",
+      "Bash(cp:*)",
+      "Bash(mkdir:*)",
+      "Bash(touch:*)",
+      "Bash(chmod:*)",
+      "Bash(sed -i*)",
+      "Bash(sed * -i*)",
+      "Bash(sed *--in-place*)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git checkout:*)",
+      "Bash(git switch:*)",
+      "Bash(git rebase:*)",
+      "Bash(git reset:*)",
+      "Bash(git * commit)",
+      "Bash(git * commit *)",
+      "Bash(git * push)",
+      "Bash(git * push *)",
+      "Bash(git * checkout *)",
+      "Bash(git * reset)",
+      "Bash(git * reset *)",
+      "Bash(gh pr create:*)"
+    ]
+  }
+}

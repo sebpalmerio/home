@@ -1,0 +1,25 @@
+id: order-flow
+kind: flow
+question: What happens, step by step, when a customer checks out?
+alt: The cart service signals a checkout to the web store, the web store places an order with the order service in the order account, the order service saves it and requests a shipment, and the shipping service assigns packing hosts in the shop account.
+caption: An order from checkout to packing.
+direction: LR
+base: store-architecture.yaml
+groups:
+  - {id: backend, type: account, label: Order account}
+  - {id: backendk, type: eks-cluster, parent: backend, label: Order cluster}
+  - {id: shop, type: account, label: Shop account}
+  - {id: shopk, type: eks-cluster, parent: shop, label: Shop cluster}
+nodes:
+  - {id: orders, icon: box, group: backendk, label: Order service, sub: Deployment}
+  - {id: table, icon: aws:dynamodb, group: backend, label: Order table}
+  - {id: web, icon: box, group: shopk, label: Web store, sub: Deployment}
+  - {id: cart, icon: external, group: shopk, label: Cart service}
+  - {id: shipping, icon: external, group: shopk, label: Shipping service}
+  - {id: packers, icon: aws:ec2, group: shop, label: Packing hosts, stack: 3}
+edges:
+  - {from: cart, to: web, step: "1", label: Signals checkout, style: dashed}
+  - {from: web, to: orders, step: "2", label: Places order}
+  - {from: orders, to: table, step: "3", label: Saves order}
+  - {from: orders, to: shipping, step: "4", label: Requests shipment}
+  - {from: shipping, to: packers, step: "5", label: Assigns hosts}

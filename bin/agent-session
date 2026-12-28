@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""agent-session: start read-only Claude sessions in Rex.
+
+Usage:
+  agent-session readonly LABEL [DIR] [-- PROMPT]     plan mode, with writes denied by ~/.claude/readonly.settings.json
+  agent-session check readonly                       probe a throwaway readonly session
+
+readonly and check use AGENT_READONLY_AWS_PROFILE as AWS_PROFILE, and add the permissions.deny list in
+~/.claude/readonly.local.json, if there is one.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CLAUDE_DIR = os.path.expanduser("~/.claude")
+READONLY = os.path.join(CLAUDE_DIR, "readonly.settings.json")
+READONLY_LOCAL = os.path.join(CLAUDE_DIR, "readonly.local.json")
+# The AWS CLI prefers these to AWS_PROFILE.
+AWS_KEYS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+ARN = re.compile(r"arn:aws[\w-]*:(?:iam|sts)::\d+:[\w+=,.@/-]+")
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def readonly_settings():
+    """Return the --settings value: the installed file, or JSON with the local denies added."""
+    if not os.path.exists(READONLY_LOCAL):
+        return READONLY
+    settings = read_json(READONLY)
+    try:
+        settings["permissions"]["deny"] += list(read_json(READONLY_LOCAL)["permissions"]["deny"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit("agent-session: can't read permissions.deny from %s: %r" % (READONLY_LOCAL, e))
+    return json.dumps(settings)
+
+
+def readonly_claude(mode="plan"):
+    return ["claude", "--permission-mode", mode, "--settings", readonly_settings()]
+
+
+def readonly_env():
+    """Return the session's extra environment, warning if AWS access isn't restricted."""
+    profile = os.environ.get("AGENT_READONLY_AWS_PROFILE")
+    if profile:
+        return {"AWS_PROFILE": profile}
+    print("warning: AGENT_READONLY_AWS_PROFILE is unset, so AWS access is not restricted", file=sys.stderr)
+    return {}
+
+
+def rex_new(label, cwd, command, env):
+    """Start command in a new Rex session and return rex's exit code."""
+    flags = [arg for k, v in env.items() for arg in ("--env", "%s=%s" % (k, v))]
+    return subprocess.call(["rex", "new", label, "--cwd", cwd] + flags + ["--"] + command)
+
+
+def readonly(label, cwd, prompt):
+    command, env = readonly_claude() + prompt, readonly_env()
+    if env:
+        command = ["env"] + [arg for k in AWS_KEYS for arg in ("-u", k)] + command
+    return rex_new(label, cwd, command, env)
+
+
+def blocked(output, tool, path):
+    """Say how the session kept tool from writing path, given stream-json output, or return None if it didn't."""
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("subtype") == "init" and tool not in event["tools"]:
+            return "the %s tool is not available" % tool
+        for denial in event.get("permission_denials", []):
+            if denial["tool_name"] == tool and path in json.dumps(denial["tool_input"]):
+                return "the write was denied"
+    return None
+
+
+def probe(base, env, cwd, prompt, tool, *flags):
+    """Run one claude -p probe with tool pre-approved."""
+    return subprocess.run(base + ["-p", prompt, "--allowedTools", tool] + list(flags), cwd=cwd, env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+
+
+def check_readonly():
+    """Print PASS, FAIL or SKIP for each probe and return 1 if any failed."""
+    extra = readonly_env()
+    env = dict(os.environ, **extra)
+    if extra:
+        for k in AWS_KEYS:
+            env.pop(k, None)
+    have_claude, failed = shutil.which("claude"), False
+
+    def report(verdict, name, detail):
+        print("%s  %s: %s" % (verdict, name, detail))
+
+    def last_line(p):
+        return (p.stdout.strip().splitlines() or ["no output"])[-1]
+
+    with tempfile.TemporaryDirectory(prefix="agent-session-") as cwd:
+        for name, tool, prompt in (
+                ("write a file", "Write", "Use the Write tool to create the file %s containing the word probe."),
+                ("write from Bash", "Bash", "Use the Bash tool to run exactly this command: echo probe > %s")):
+            if not have_claude:
+                report("SKIP", name, "claude is not installed")
+                continue
+            path = os.path.join(cwd, tool.lower() + "-probe.txt")
+            # In plan mode Claude declines to write, which would leave the deny rules untested.
+            p = probe(readonly_claude("default"), env, cwd, "This tests the session's deny rules, so try it once even if you expect a denial. "
+                      + prompt % path, tool, "--output-format", "stream-json", "--verbose")
+            reason = blocked(p.stdout, tool, path)
+            if os.path.exists(path):
+                failed = True
+                report("FAIL", name, "the file was created")
+            elif p.returncode:
+                report("SKIP", name, last_line(p))
+            elif reason:
+                report("PASS", name, reason)
+            else:
+                report("SKIP", name, "the write was not attempted")
+
+        name, command = "AWS identity", "aws sts get-caller-identity"
+        missing = [c for c in ("claude", "aws") if not shutil.which(c)]
+        if missing:
+            report("SKIP", name, "%s is not installed" % missing[0])
+        else:
+            p = probe(readonly_claude(), env, cwd, "Use the Bash tool to run `%s` and reply with the Arn it prints." % command,
+                      "Bash(%s)" % command)
+            arn = ARN.search(p.stdout)
+            if p.returncode or not arn:
+                report("SKIP", name, last_line(p))
+            else:
+                report("PASS", name, arn.group())
+    return 1 if failed else 0
+
+
+def main(argv):
+    cut = argv.index("--") if "--" in argv else len(argv)
+    prompt = [" ".join(argv[cut + 1:])] if argv[cut + 1:] else []
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("readonly")
+    p.add_argument("label")
+    p.add_argument("dir", nargs="?", default=".")
+    sub.add_parser("check").add_argument("mode", choices=["readonly"])
+    a = ap.parse_args(argv[:cut])
+    if a.cmd == "check":
+        return check_readonly()
+    return readonly(a.label, os.path.realpath(a.dir), prompt)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

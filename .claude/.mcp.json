@@ -7,6 +7,11 @@
         "-lc",
         "exec \"$HOME/.toolbox/bin/builder-mcp\""
       ]
+    },
+    "gopls": {
+      "type": "stdio",
+      "command": "gopls",
+      "args": ["mcp"]
     }
   }
 }

@@ -7,6 +7,7 @@
 !Brewfile
 !.gitignore
 !.gitignore.global
+!.agent-gate.toml
 !.gitconfig
 !.zprofile
 !.zshrc
@@ -28,6 +29,25 @@
 !bin/aws
 !bin/aws_account
 !bin/assume_role
+!bin/agent-gate
+!bin/agent-guard
+!bin/style-lint
+!bin/agent-session
+!bin/verify-claims
+!bin/agent-history
+!bin/tests
+!bin/tests/*.py
+
+# Docs
+!docs
+!docs/harness.md
+!docs/bootstrap
+!docs/bootstrap/*.md
+
+# Templates for other repos
+!templates
+!templates/github
+!templates/github/*.yml
 
 # Agent config and shared skills
 !.agents
@@ -37,9 +57,19 @@
 !.claude/.mcp.json
 !.claude/CLAUDE.md
 !.claude/settings.json
+!.claude/readonly.settings.json
 !.claude/statusline.sh
+!.claude/agents
+!.claude/agents/*.md
+!.claude/workflows
+!.claude/workflows/*.js
 !.codex
 !.codex/config.toml
+!.codex/AGENTS.md
+!.codex/hooks.json
+!.codex/*.config.toml
+!.codex/schemas
+!.codex/schemas/*.json
 
 # App config
 !.config

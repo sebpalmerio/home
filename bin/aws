@@ -40,11 +40,19 @@ hash_stdin() {
   fi
 }
 
-if [[ "${1:-}" != "eks" || "${2:-}" != "get-token" ]]; then
+# The environment doesn't show which identity a container endpoint serves, so its tokens aren't cached.
+if [[ "${1:-}" != "eks" || "${2:-}" != "get-token" ||
+  -n "${AWS_CONTAINER_CREDENTIALS_FULL_URI:-}${AWS_CONTAINER_CREDENTIALS_RELATIVE_URI:-}" ]]; then
   exec "$REAL_AWS" "$@"
 fi
 
-cache_key="$(printf '%s\0' "$@" | hash_stdin)"
+# The token belongs to the identity the environment selects, so that is part of the key. Only the hash is stored.
+identity=()
+for name in AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_CONFIG_FILE \
+  AWS_SHARED_CREDENTIALS_FILE AWS_ACCOUNT_ID AWS_ACCOUNT_ROLE AWS_REGION AWS_DEFAULT_REGION; do
+  identity+=("$name=${!name:-}")
+done
+cache_key="$(printf '%s\0' "$@" "${identity[@]}" | hash_stdin)"
 CACHE_FILE="$CACHE_ROOT/k8s_token_$cache_key"
 
 for cache in "$CACHE_ROOT"/k8s_token_*; do

@@ -21,7 +21,7 @@ cluster — remediate, return to Analyze, repeat. Stop when charges are resolved
 
 ## 1. Understand
 
-Read ALL design documents before anything else. They typically live at `docs/design.md`, `docs/*.md`, or `DESIGN.md` in the repository root. Look for files that describe system behavior and architecture. If no design documents exist, stop the inquisition and report that design authority is missing; recommend `shape` when the user wants to create the design. When designs are ambiguous, contradictory, or clearly stale, surface this to the user — don't treat a stale design as gospel.
+Read ALL design documents before anything else. They typically live at `docs/design.md`, `docs/*.md`, or `DESIGN.md` in the repository root. Look for files that describe system behavior and architecture. If no design documents exist, stop the inquisition and report that design authority is missing; recommend `spec` when the user wants to create one. When designs are ambiguous, contradictory, or clearly stale, surface this to the user — don't treat a stale design as gospel.
 
 Build the mental model of intended architecture. Know what complexity you EXPECT to see and where. Every judgment in later steps flows from this model.
 

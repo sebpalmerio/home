@@ -1,0 +1,108 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "proposal",
+    "requirements",
+    "tasks",
+    "notes"
+  ],
+  "properties": {
+    "proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "why",
+        "what_changes",
+        "non_goals",
+        "stop_condition"
+      ],
+      "properties": {
+        "why": {
+          "type": "string"
+        },
+        "what_changes": {
+          "type": "string"
+        },
+        "non_goals": {
+          "type": "string"
+        },
+        "stop_condition": {
+          "type": "string"
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "op",
+          "title",
+          "text",
+          "scenarios",
+          "check"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "ADDED",
+              "MODIFIED",
+              "REMOVED"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "scenarios": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "when",
+                "then"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "when": {
+                  "type": "string"
+                },
+                "then": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "check": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

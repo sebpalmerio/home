@@ -1,0 +1,23 @@
+id: store-architecture
+kind: architecture
+question: Which accounts own which components, and how does an order reach shipping?
+alt: The shop account runs the web store with the cart and shipping services; the order account runs the order service, which saves orders to a table, queues invoices, and requests shipments.
+direction: LR
+groups:
+  - {id: backend, type: account, label: Order account}
+  - {id: backendk, type: eks-cluster, parent: backend, label: Order cluster}
+  - {id: shop, type: account, label: Shop account}
+  - {id: shopk, type: eks-cluster, parent: shop, label: Shop cluster}
+nodes:
+  - {id: orders, icon: box, group: backendk, label: Order service, sub: Deployment}
+  - {id: table, icon: aws:dynamodb, group: backend, label: Order table}
+  - {id: queue, icon: aws:sqs, group: backend, label: Invoice queue}
+  - {id: web, icon: box, group: shopk, label: Web store, sub: Deployment}
+  - {id: cart, icon: external, group: shopk, label: Cart service}
+  - {id: shipping, icon: external, group: shopk, label: Shipping service}
+edges:
+  - {from: web, to: orders, step: "1", label: Places order}
+  - {from: orders, to: table, step: "2", label: Saves order}
+  - {from: orders, to: queue, step: "3", label: Queues invoice}
+  - {from: orders, to: shipping, step: "4", label: Requests shipment}
+  - {from: cart, to: web, label: Watches carts, style: dashed}

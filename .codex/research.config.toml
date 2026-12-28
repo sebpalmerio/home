@@ -1,0 +1,4 @@
+# Codex profile for the research lane, used as: codex exec -p research ...
+# The model comes from your base config.toml; set model here to override it for this lane.
+model_reasoning_effort = "high"
+approvals_reviewer = "user"

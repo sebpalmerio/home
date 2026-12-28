@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""agent-history: search past Claude and Codex sessions from a local sqlite index.
+
+Commands:
+  index                    update the index from changed transcripts
+  search QUERY [--tool claude|codex] [--repo SUBSTR] [--since YYYY-MM-DD] [--limit N]
+  show SESSION_ID          print a session's prompts in order and the refs it mentions
+  runs [--repo SUBSTR]     list workflow runs
+
+Reads ~/.claude/projects and ~/.codex/sessions (never writes there); the index lives in
+~/.cache/agent-history/index.sqlite. Every command updates the index first.
+"""
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import sqlite3
+import sys
+
+HOME = os.path.expanduser("~")
+DB = os.path.join(HOME, ".cache/agent-history/index.sqlite")
+REF = re.compile(r"https?://[^\s<>\"')\]]+|\bCR-\d+\b|(?<![\w/#])#\d+\b")
+# Context that Codex injects into the user role of response items.
+CODEX_CONTEXT = re.compile(r"\s*(?:<(?:environment_context|turn_aborted|subagent_notification|user_action|/?image)\b"
+                           r"|# AGENTS\.md instructions)")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, mtime_ns INTEGER, size INTEGER);
+CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, tool TEXT, cwd TEXT, branch TEXT, path TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS prompts USING fts5(text, session UNINDEXED, ts UNINDEXED, path UNINDEXED);
+CREATE TABLE IF NOT EXISTS refs(session TEXT, ref TEXT, path TEXT);
+CREATE TABLE IF NOT EXISTS runs(run_id TEXT, name TEXT, ts TEXT, session TEXT, path TEXT);
+"""
+
+
+def read_jsonl(path):
+    """Yield the JSON objects in path, skipping lines that don't parse."""
+    with open(path, errors="replace") as f:
+        for line in f:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                yield rec
+
+
+def block_texts(content, kind):
+    """Return the text of content blocks of the given type (or the string itself)."""
+    if isinstance(content, str):
+        return [content] if kind == "text" else []
+    out = []
+    for b in content if isinstance(content, list) else []:
+        if isinstance(b, dict) and b.get("type") == kind:
+            c = b.get("content") if kind == "tool_result" else b.get("text")
+            out.extend([c] if isinstance(c, str) else block_texts(c, "text"))
+    return out
+
+
+def typed_by_user(rec):
+    """Report whether a Claude user record is not injected by the harness."""
+    origin = rec.get("origin")
+    injected = isinstance(origin, dict) and origin.get("kind") != "human"
+    return not (injected or rec.get("isMeta") or rec.get("isCompactSummary"))
+
+
+def parse_claude(path):
+    """Return (session, prompts, texts, runs) for a Claude transcript."""
+    sess = {"id": os.path.basename(path)[:-len(".jsonl")], "tool": "claude", "cwd": "", "branch": ""}
+    prompts, texts, runs = [], [], []
+    for rec in read_jsonl(path):
+        sess["cwd"] = sess["cwd"] or rec.get("cwd") or ""
+        sess["branch"] = sess["branch"] or rec.get("gitBranch") or ""
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        ts = rec.get("timestamp") or ""
+        if rec.get("type") == "user":
+            if typed_by_user(rec):
+                prompts.extend((t, ts) for t in block_texts(msg.get("content"), "text"))
+            texts.extend(block_texts(msg.get("content"), "tool_result"))
+            r = rec.get("toolUseResult")
+            if isinstance(r, dict) and r.get("runId"):
+                runs.append((r["runId"], r.get("workflowName") or "", ts))
+        elif rec.get("type") == "assistant":
+            texts.extend(block_texts(msg.get("content"), "text"))
+    return sess, prompts, texts, runs
+
+
+def parse_codex(path):
+    """Return (session, prompts, texts, runs) for a Codex rollout; subagent threads get an empty id."""
+    sess = {"id": "", "tool": "codex", "cwd": "", "branch": ""}
+    prompts, item_prompts, texts = [], [], []
+    for rec in read_jsonl(path):
+        p = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        ts = rec.get("timestamp") or ""
+        if rec.get("type") == "session_meta" and not sess["id"]:
+            if p.get("parent_thread_id") or p.get("session_id", p.get("id")) != p.get("id"):
+                break
+            git = p.get("git") if isinstance(p.get("git"), dict) else {}
+            sess.update(id=p.get("id") or "", cwd=p.get("cwd") or "", branch=git.get("branch") or "")
+        elif rec.get("type") == "event_msg" and isinstance(p.get("message"), str):
+            if p.get("type") == "user_message":
+                prompts.append((p["message"], ts))
+            elif p.get("type") == "agent_message":
+                texts.append(p["message"])
+        elif rec.get("type") == "response_item":
+            if p.get("role") == "user":
+                item_prompts.extend((t, ts) for t in block_texts(p.get("content"), "input_text")
+                                    if not CODEX_CONTEXT.match(t))
+            elif p.get("role") == "assistant":
+                texts.extend(block_texts(p.get("content"), "output_text"))
+            elif p.get("type") in ("function_call_output", "custom_tool_call_output"):
+                out = p.get("output")
+                texts.extend([out] if isinstance(out, str) else block_texts(out, "input_text"))
+    # Rollouts that record user_message events repeat the same prompts as response items.
+    return sess, prompts or item_prompts, texts, []
+
+
+def parse_workflow(path):
+    """Return the run recorded in a Claude workflow file."""
+    with open(path, errors="replace") as f:
+        try:
+            w = json.load(f)
+        except ValueError:
+            return None
+    if not isinstance(w, dict) or not w.get("runId"):
+        return None
+    session = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    return w["runId"], w.get("workflowName") or "", w.get("timestamp") or "", session
+
+
+def sources():
+    """Yield (path, kind) for every transcript and workflow file."""
+    projects = os.path.join(HOME, ".claude/projects")
+    for p in glob.glob(os.path.join(projects, "*", "*.jsonl")):
+        yield p, "claude"
+    for p in glob.glob(os.path.join(projects, "*", "*", "workflows", "*.json")):
+        yield p, "workflow"
+    for p in glob.glob(os.path.join(HOME, ".codex/sessions/**/*.jsonl"), recursive=True):
+        yield p, "codex"
+
+
+def forget(db, path):
+    """Delete everything indexed from path."""
+    for table in ("sessions", "prompts", "refs", "runs", "files"):
+        db.execute("DELETE FROM %s WHERE path = ?" % table, (path,))
+
+
+def index(db):
+    """Re-read files whose mtime or size changed since they were last indexed, and drop deleted ones."""
+    known = {r[0]: (r[1], r[2]) for r in db.execute("SELECT path, mtime_ns, size FROM files")}
+    found = set()
+    for path, kind in sources():
+        found.add(path)
+        st = os.stat(path)
+        if known.get(path) == (st.st_mtime_ns, st.st_size):
+            continue
+        # Parse before the first write so other processes can write meanwhile.
+        if kind == "workflow":
+            run = parse_workflow(path)
+            forget(db, path)
+            if run:
+                db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", run + (path,))
+        else:
+            sess, prompts, texts, runs = (parse_claude if kind == "claude" else parse_codex)(path)
+            forget(db, path)
+            if sess["id"]:
+                sid = sess["id"]
+                db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?, ?, ?)",
+                           (sid, sess["tool"], sess["cwd"], sess["branch"], path))
+                db.executemany("INSERT INTO prompts VALUES (?, ?, ?, ?)", [(t, sid, ts, path) for t, ts in prompts])
+                refs = []
+                for t in [p[0] for p in prompts] + texts:
+                    refs.extend(r for r in REF.findall(t) if r not in refs)
+                db.executemany("INSERT INTO refs VALUES (?, ?, ?)", [(sid, r, path) for r in refs])
+                db.executemany("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", [r + (sid, path) for r in runs])
+        db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?)", (path, st.st_mtime_ns, st.st_size))
+        db.commit()
+    for path in known.keys() - found:
+        forget(db, path)
+    db.commit()
+
+
+def open_db():
+    """Open the index, readable only by the current user."""
+    cache = os.path.dirname(DB)
+    os.makedirs(cache, mode=0o700, exist_ok=True)
+    os.chmod(cache, 0o700)
+    os.close(os.open(DB, os.O_CREAT, 0o600))
+    os.chmod(DB, 0o600)
+    db = sqlite3.connect(DB, timeout=60)
+    # Switching to WAL ignores the busy timeout, so concurrent first runs take turns.
+    lock = os.open(cache, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(SCHEMA)
+    finally:
+        os.close(lock)
+    return db
+
+
+def resume(tool, sid, cwd):
+    """Return the shell command that resumes a session."""
+    cmd = "claude --resume " + sid if tool == "claude" else "codex resume " + sid
+    return "cd %s && %s" % (shlex.quote(cwd), cmd) if cwd else cmd
+
+
+def search(db, a):
+    """Print the best matching prompt of each matching session."""
+    query = " ".join('"%s"' % t.replace('"', '""') for t in a.query.split())
+    sql = ("SELECT s.id, s.tool, s.cwd, s.branch, p.ts, snippet(prompts, 0, '[', ']', '...', 16) "
+           "FROM prompts p JOIN sessions s ON s.id = p.session WHERE prompts MATCH ?")
+    args = [query]
+    if a.tool:
+        sql += " AND s.tool = ?"
+        args.append(a.tool)
+    if a.repo:
+        sql += " AND instr(s.cwd, ?) > 0"
+        args.append(a.repo)
+    if a.since:
+        sql += " AND p.ts >= ?"
+        args.append(a.since)
+    seen = set()
+    for sid, tool, cwd, branch, ts, snip in db.execute(sql + " ORDER BY rank", args):
+        if sid in seen:
+            continue
+        seen.add(sid)
+        print("%s  %s  %s  %s" % (ts[:16].replace("T", " "), tool, cwd, branch))
+        print("  " + " ".join(snip.split()))
+        print("  " + resume(tool, sid, cwd))
+        if len(seen) >= a.limit:
+            break
+
+
+def show(db, a):
+    """Print a session's header, prompts and refs."""
+    row = db.execute("SELECT tool, cwd, branch FROM sessions WHERE id = ?", (a.session,)).fetchone()
+    if not row:
+        sys.stderr.write("agent-history: no session %s\n" % a.session)
+        return 1
+    tool, cwd, branch = row
+    print("%s  %s  %s  %s" % (a.session, tool, cwd, branch))
+    print(resume(tool, a.session, cwd))
+    for text, ts in db.execute("SELECT text, ts FROM prompts WHERE session = ? ORDER BY ts, rowid", (a.session,)):
+        print("\n[%s]\n%s" % (ts[:16].replace("T", " "), text.strip()))
+    refs = [r[0] for r in db.execute("SELECT ref FROM refs WHERE session = ? ORDER BY rowid", (a.session,))]
+    if refs:
+        print("\nrefs:")
+        for r in refs:
+            print("  " + r)
+    return 0
+
+
+def runs(db, a):
+    """Print one line per workflow run, newest first."""
+    sql = ("SELECT r.run_id, max(r.name), min(r.ts), r.session, coalesce(s.cwd, '') "
+           "FROM runs r LEFT JOIN sessions s ON s.id = r.session")
+    args = []
+    if a.repo:
+        sql += " WHERE instr(s.cwd, ?) > 0"
+        args.append(a.repo)
+    for run_id, name, ts, sid, cwd in db.execute(sql + " GROUP BY r.run_id ORDER BY min(r.ts) DESC", args):
+        print("%s  %-10s %s  %s  %s" % (ts[:16].replace("T", " "), name, run_id, sid, cwd))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="agent-history")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("index")
+    s = sub.add_parser("search")
+    s.add_argument("query")
+    s.add_argument("--tool", choices=("claude", "codex"))
+    s.add_argument("--repo")
+    s.add_argument("--since")
+    s.add_argument("--limit", type=int, default=20)
+    s = sub.add_parser("show")
+    s.add_argument("session")
+    s = sub.add_parser("runs")
+    s.add_argument("--repo")
+    a = ap.parse_args(argv)
+    db = open_db()
+    index(db)
+    if a.cmd == "search":
+        search(db, a)
+    elif a.cmd == "show":
+        return show(db, a)
+    elif a.cmd == "runs":
+        runs(db, a)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

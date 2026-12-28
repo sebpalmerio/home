@@ -7,6 +7,10 @@ service_tier = "fast"
 terminal_resize_reflow = true
 goals = true
 
+[mcp_servers.gopls]
+command = "gopls"
+args = ["mcp"]
+
 [desktop]
 appearanceTheme = "dark"
 appearanceDarkCodeThemeId = "catppuccin"

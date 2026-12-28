@@ -1,0 +1,3 @@
+# agent-gate settings for this repo (see bin/agent-gate)
+test_cmd = "python3 bin/tests/run.py"
+test_cmd_fast = "python3 bin/tests/run.py --fast"

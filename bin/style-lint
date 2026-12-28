@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""style-lint: check prose, commit messages, PR descriptions and review comments against the style rules.
+
+Usage: style-lint [--kind prose|commit|pr|review] [file]    (reads stdin without a file)
+
+Prints one line per violation and exits 1 if there are any. Code spans, code blocks and URLs are skipped.
+"""
+import argparse
+import re
+import sys
+
+SUBJECT_CHARS = 72
+PR_LINES = 8
+PR_WORDS = 150
+REVIEW_SENTENCES = 4
+
+BANNED = re.compile("|".join((
+    r"\bthe remaining problem is to\b",
+    r"\bthis design accepts\b",
+    r"\bas follows\b",
+    r"\bsections?\s+walks?\s+through\b",
+    r"\bthis section gives\b",
+)).replace(" ", r"\s+"), re.I)
+
+FENCE = re.compile(r"^[ \t]*(```|~~~)[^`\n]*$.*?(?:^[ \t]*\1[^\n]*$|\Z)", re.M | re.S)
+NOT_PROSE = re.compile(r"(`+).+?\1|https?://\S*[^\s.,;:!?)]|&#?\w+;")
+# A one-word key needs a URL, ticket, commit or email after it, so `Why: ...` still counts as a body.
+TRAILER = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)+: \S|"
+                     r"[A-Za-z]+: (https?://|[\w./-]*#\d|[A-Z]+-?\d|[0-9a-f]{7,40}\b|[^<]*<\S+@)")
+SENTENCE_END = re.compile(r"(?<!e\.g)(?<!i\.e)[.!?]+\s+|\n\s*\n|\n\s*[-*] ")
+
+
+def mask(text):
+    """Replace code and URLs with placeholders, keeping line numbers."""
+    text = FENCE.sub(lambda m: "\n" * m.group().count("\n"), text)
+    return NOT_PROSE.sub("``", text)
+
+
+def lint_prose(text):
+    """Violations that apply to every kind."""
+    found = [(n, "semicolon in prose, split it into two sentences")
+             for n, line in enumerate(text.split("\n"), 1) if ";" in line]
+    found += [(text.count("\n", 0, m.start()) + 1,
+               'banned phrase "%s", say it plainly' % " ".join(m.group().split())) for m in BANNED.finditer(text)]
+    return ["line %d: %s" % f for f in sorted(found)]
+
+
+def lint_commit(text):
+    """Violations of the one-line commit message rule. Trailers are allowed."""
+    subject, _, body = text.strip().partition("\n")
+    found = []
+    if len(subject) > SUBJECT_CHARS:
+        found.append("commit subject is %d characters, the limit is %d" % (len(subject), SUBJECT_CHARS))
+    paragraphs = re.split(r"\n\s*\n", body.strip())
+    if all(TRAILER.match(line) for line in paragraphs[-1].split("\n")):
+        paragraphs.pop()
+    if any(paragraphs):
+        found.append("commit body is not allowed, keep the message to one subject line")
+    return found
+
+
+def lint_pr(text):
+    """Violations of the PR description limits."""
+    lines = sum(1 for line in text.split("\n") if line.strip())
+    words = len(text.split())
+    found = []
+    if lines > PR_LINES:
+        found.append("PR description is %d lines, the limit is %d" % (lines, PR_LINES))
+    if words > PR_WORDS:
+        found.append("PR description is %d words, the limit is %d" % (words, PR_WORDS))
+    return found
+
+
+def lint_review(text):
+    """Violations of the review comment limit."""
+    n = sum(1 for s in SENTENCE_END.split(text) if re.search(r"\w", s))
+    if n > REVIEW_SENTENCES:
+        return ["review comment is %d sentences, the limit is %d" % (n, REVIEW_SENTENCES)]
+    return []
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Check text against the style rules.")
+    ap.add_argument("--kind", choices=("prose", "commit", "pr", "review"), default="prose")
+    ap.add_argument("file", nargs="?")
+    args = ap.parse_args()
+    if args.file:
+        with open(args.file, encoding="utf-8") as f:
+            raw = f.read()
+    else:
+        raw = sys.stdin.buffer.read().decode("utf-8")
+    text = mask(raw)
+    found = lint_prose(text)
+    if args.kind == "commit":
+        found += lint_commit(raw)
+    elif args.kind == "pr":
+        found += lint_pr(text)
+    elif args.kind == "review":
+        found += lint_review(text)
+    for line in found:
+        print(line)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

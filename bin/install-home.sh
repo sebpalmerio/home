@@ -6,6 +6,10 @@ REPO_BRANCH="${HOME_REPO_BRANCH:-main}"
 REPO_DIR="${HOME_REPO_DIR:-$HOME/workplace/home}"
 BACKUP="${HOME_INSTALL_BACKUP:-1}"
 OS_NAME="$(uname -s)"
+PINNED_GO_TOOLS=(
+  github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.2
+  sigs.k8s.io/crdify@v0.6.0
+)
 
 log() {
   printf '==> %s\n' "$*"
@@ -18,6 +22,9 @@ warn() {
 have() {
   command -v "$1" >/dev/null 2>&1
 }
+
+# npm packages of the agent CLIs that aren't installed yet. Checked here because later steps change PATH.
+AGENT_CLIS="$(have claude || echo @anthropic-ai/claude-code) $(have codex || echo @openai/codex)"
 
 as_root() {
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
@@ -179,6 +186,98 @@ replace_dir_contents() {
   cp -R "$src_dir"/. "$dest_dir"/
 }
 
+# Skills Claude runs as saved workflows of the same name (.claude/workflows). They're installed for Codex and
+# other agents, but not into ~/.claude/skills, so each command resolves to one thing in each tool.
+CLAUDE_WORKFLOW_SKILLS=" spec ship fix review research "
+
+# Move a skill to ~/.home-backups. With HOME_INSTALL_BACKUP=0 a skill this repo owns (owned=1) is deleted instead.
+backup_skill() {
+  local dest="$1" owned="${2:-0}"
+  [[ "$BACKUP" == "1" || "$owned" != "1" ]] || { rm -rf "$dest"; return 0; }
+  local stamp backup
+  stamp="$(date +%Y%m%d%H%M%S)"
+  backup="$HOME/.home-backups/$stamp/$(basename "$(dirname "$dest")")-$(basename "$(dirname "$(dirname "$dest")")")/$(basename "$dest")"
+  mkdir -p "$(dirname "$backup")"
+  log "Backing up $dest to $backup"
+  mv "$dest" "$backup"
+}
+
+# Install this repo's skills into dest one by one. dest/.home-skills records what this repo owns, so skills
+# removed from the repo are removed from dest on the next install. Skills from anywhere else (plugins, symlinks
+# into other repos, same-named directories the manifest doesn't list) are left alone. Without a manifest, as on
+# the first install, ownership is unknown: same-named directories are replaced, and always backed up.
+install_skills() {
+  local dest="$1" claude="${2:-0}"
+  local manifest="$dest/.home-skills" name src owned="" mine
+  mkdir -p "$dest"
+  if [[ -f "$manifest" ]]; then
+    owned=" $(tr '\n' ' ' < "$manifest") "
+  fi
+  for name in $owned; do
+    if [[ ! -d "$REPO_DIR/.agents/skills/$name" && -d "$dest/$name" && ! -L "$dest/$name" ]]; then
+      backup_skill "$dest/$name" 1
+    fi
+  done
+  : > "$manifest.tmp"
+  for src in "$REPO_DIR"/.agents/skills/*/; do
+    name="$(basename "$src")"
+    if [[ -L "$dest/$name" ]]; then
+      warn "Leaving $dest/$name alone: it is a symlink managed elsewhere"
+      continue
+    fi
+    mine=0; [[ "$owned" == *" $name "* ]] && mine=1
+    if [[ "$claude" == "1" && "$CLAUDE_WORKFLOW_SKILLS" == *" $name "* ]]; then
+      if [[ -d "$dest/$name" && ( -z "$owned" || "$mine" == "1" ) ]]; then
+        backup_skill "$dest/$name" "$mine"
+      fi
+      continue
+    fi
+    if [[ -d "$dest/$name" ]] && diff -qr "$src" "$dest/$name" >/dev/null 2>&1; then
+      printf '%s\n' "$name" >> "$manifest.tmp"
+      continue
+    fi
+    if [[ -e "$dest/$name" && -n "$owned" && "$mine" == "0" ]]; then
+      warn "Leaving $dest/$name alone: this repo didn't install it"
+      continue
+    fi
+    printf '%s\n' "$name" >> "$manifest.tmp"
+    [[ -e "$dest/$name" ]] && backup_skill "$dest/$name" "$mine"
+    cp -R "$src" "$dest/$name"
+  done
+  mv "$manifest.tmp" "$manifest"
+}
+
+install_dir_files() {
+  local src_dir="$1" dest_dir="$2" pattern="$3" f
+  mkdir -p "$dest_dir"
+  for f in "$src_dir"/$pattern; do
+    [[ -e "$f" ]] || continue
+    install_file "$f" "$dest_dir/$(basename "$f")"
+  done
+}
+
+# Write ~/.codex/AGENTS.md: the repo's text, then the machine's own ~/.codex/AGENTS.local.md if there is one.
+install_codex_instructions() {
+  local local_file="$HOME/.codex/AGENTS.local.md" tmp
+  tmp="$(mktemp)"
+  cat "$REPO_DIR/.codex/AGENTS.md" > "$tmp"
+  if [[ -f "$local_file" ]]; then
+    { echo; cat "$local_file"; } >> "$tmp"
+  fi
+  install_file "$tmp" "$HOME/.codex/AGENTS.md"
+  rm -f "$tmp"
+}
+
+# Add src's MCP servers to dest, the file Claude Code reads for user scope. Claude Code keeps its own state in
+# dest too, so everything already there, including servers of the same name, is kept.
+install_claude_mcp_servers() {
+  local src="$1" dest="$2" tmp
+  [[ -e "$dest" ]] || (umask 077; printf '{}\n' > "$dest")
+  tmp="$(mktemp "$dest.XXXXXX")"
+  jq --slurpfile src "$src" '.mcpServers = $src[0].mcpServers + .mcpServers' "$dest" > "$tmp"
+  mv "$tmp" "$dest"
+}
+
 install_zsh_plugins() {
   local manifest="$REPO_DIR/.zsh-plugins.txt"
   local plugins_dir="$HOME/.zsh/plugins"
@@ -222,6 +321,12 @@ install_vscode_extensions() {
 install_macos_bundle() {
   log "Installing Homebrew bundle"
   brew bundle --file "$REPO_DIR/Brewfile"
+  install_agent_clis
+  # brew bundle can't pin Go tools.
+  local tool
+  for tool in "${PINNED_GO_TOOLS[@]}"; do
+    install_go_tool "$tool"
+  done
 }
 
 install_starship_linux() {
@@ -374,6 +479,14 @@ install_awscurl_linux() {
   fi
 }
 
+# Install the agent CLIs listed in AGENT_CLIS.
+install_agent_clis() {
+  local package
+  for package in $AGENT_CLIS; do
+    npm install -g "$package" || warn "Failed to install $package"
+  done
+}
+
 install_npm_globals() {
   if ! have npm; then
     warn "npm not found; skipping npm global tools"
@@ -385,9 +498,15 @@ install_npm_globals() {
   mkdir -p "$npm_prefix"
   npm config set prefix "$npm_prefix"
   export PATH="$npm_prefix/bin:$PATH"
-  if ! npm install -g corepack @anthropic-ai/claude-code; then
+  if ! npm install -g corepack; then
     warn "Failed to install one or more npm global tools"
   fi
+  install_agent_clis
+}
+
+# Install one Go tool, given as package@version.
+install_go_tool() {
+  env -u GOROOT GOTOOLCHAIN=auto go install "$1" || warn "Failed to install Go tool: $1"
 }
 
 install_go_tools() {
@@ -411,13 +530,12 @@ install_go_tools() {
     github.com/josharian/impl@latest
     go.uber.org/mock/mockgen@latest
     honnef.co/go/tools/cmd/staticcheck@latest
+    "${PINNED_GO_TOOLS[@]}"
   )
 
   local tool
   for tool in "${tools[@]}"; do
-    if ! env -u GOROOT GOTOOLCHAIN=auto go install "$tool"; then
-      warn "Failed to install Go tool: $tool"
-    fi
+    install_go_tool "$tool"
   done
 }
 
@@ -458,7 +576,14 @@ install_configs() {
   install_file "$REPO_DIR/bin/aws_account" "$HOME/bin/aws_account"
   install_file "$REPO_DIR/bin/assume_role" "$HOME/bin/assume_role"
   install_file "$REPO_DIR/bin/login.sh" "$HOME/bin/login.sh"
+  install_file "$REPO_DIR/bin/agent-gate" "$HOME/bin/agent-gate"
+  install_file "$REPO_DIR/bin/agent-guard" "$HOME/bin/agent-guard"
+  install_file "$REPO_DIR/bin/style-lint" "$HOME/bin/style-lint"
+  install_file "$REPO_DIR/bin/agent-session" "$HOME/bin/agent-session"
+  install_file "$REPO_DIR/bin/verify-claims" "$HOME/bin/verify-claims"
+  install_file "$REPO_DIR/bin/agent-history" "$HOME/bin/agent-history"
   chmod +x "$HOME/bin/install-home.sh" "$HOME/bin/ada" "$HOME/bin/aws" "$HOME/bin/aws_account" "$HOME/bin/assume_role" "$HOME/bin/login.sh"
+  chmod +x "$HOME/bin/agent-gate" "$HOME/bin/agent-guard" "$HOME/bin/style-lint" "$HOME/bin/agent-session" "$HOME/bin/verify-claims" "$HOME/bin/agent-history"
   replace_dir_contents "$REPO_DIR/bin/setup" "$HOME/bin/setup"
 
   install_file "$REPO_DIR/.aws/config" "$HOME/.aws/config"
@@ -477,15 +602,22 @@ install_configs() {
   fi
 
   install_file "$REPO_DIR/.codex/config.toml" "$HOME/.codex/config.toml"
-  install_file "$REPO_DIR/.claude/.mcp.json" "$HOME/.claude/.mcp.json"
+  install_codex_instructions
+  install_file "$REPO_DIR/.codex/hooks.json" "$HOME/.codex/hooks.json"
+  install_dir_files "$REPO_DIR/.codex" "$HOME/.codex" "*.config.toml"
+  install_dir_files "$REPO_DIR/.codex/schemas" "$HOME/.codex/schemas" "*.json"
+  install_claude_mcp_servers "$REPO_DIR/.claude/.mcp.json" "$HOME/.claude.json"
   install_file "$REPO_DIR/.claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
   install_file "$REPO_DIR/.claude/settings.json" "$HOME/.claude/settings.json"
+  install_file "$REPO_DIR/.claude/readonly.settings.json" "$HOME/.claude/readonly.settings.json"
   install_file "$REPO_DIR/.claude/statusline.sh" "$HOME/.claude/statusline.sh"
   chmod +x "$HOME/.claude/statusline.sh"
+  install_dir_files "$REPO_DIR/.claude/agents" "$HOME/.claude/agents" "*.md"
+  install_dir_files "$REPO_DIR/.claude/workflows" "$HOME/.claude/workflows" "*.js"
 
-  replace_dir_contents "$REPO_DIR/.agents/skills" "$HOME/.agents/skills"
-  replace_dir_contents "$REPO_DIR/.agents/skills" "$HOME/.codex/skills"
-  replace_dir_contents "$REPO_DIR/.agents/skills" "$HOME/.claude/skills"
+  install_skills "$HOME/.agents/skills"
+  install_skills "$HOME/.codex/skills"
+  install_skills "$HOME/.claude/skills" 1
 }
 
 main() {

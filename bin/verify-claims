@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""verify-claims: check that each research claim's quote appears at its source.
+
+Input: a JSON list (file or stdin) of {"id", "claim", "url", "quote", "date"}.
+Output: the same list with "status" and "note" added, as JSON on stdout (or -o FILE).
+
+status:
+  verified         the quote appears in the fetched page (whitespace, case and quote-mark insensitive)
+  quote_not_found  the page loaded but the quote isn't on it
+  fetch_failed     the page couldn't be read (login wall, PDF, network); verify it another way
+  no_quote         the claim has no quote to check
+Claims older than --stale-days (default 183) also get "stale": true.
+--expect N exits 2 and writes nothing unless the input has exactly N claims.
+
+`verify-claims hook` is a Claude Code PostToolUse hook on StructuredOutput: it saves a research lane's claims to
+the result's save_to path, so no agent has to retype them. It only writes claims.<lane>.raw.json files in a
+report directory under ~/workplace/research or ~/oss/research, and ignores every other result.
+"""
+import argparse
+import concurrent.futures
+import datetime
+import gzip
+import html
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+
+UA = "verify-claims/1 (+research citation checker)"
+LOGIN = re.compile(r"(signin|sign-in|login|/auth|sso[./]|okta|accounts\.google)", re.I)
+
+
+class Text(HTMLParser):
+    def __init__(self):
+        HTMLParser.__init__(self)
+        self.parts, self.skip = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "svg"):
+            self.skip += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg") and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+def normalize(s):
+    s = html.unescape(s)
+    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    s = s.replace("\u2013", "-").replace("\u2014", "-").replace("\u00a0", " ")
+    s = re.sub(r"[`*_]", "", s)
+    # Text around inline tags is joined with spaces the reader never sees, so compare without any whitespace.
+    return re.sub(r"\s+", "", s).lower()
+
+
+def fetch(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,text/plain,*/*",
+                                               "Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final = resp.geturl()
+        ctype = resp.headers.get("Content-Type", "")
+        body = resp.read(8 * 1024 * 1024)
+        if resp.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+    return final, ctype, body
+
+
+def check(claim, timeout, today, stale_days):
+    out = dict(claim)
+    date = str(claim.get("date") or "")
+    m = re.match(r"^(\d{4})-(\d{2})(?:-(\d{2}))?", date)
+    if m:
+        d = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3) or 1))
+        out["stale"] = (today - d).days > stale_days
+    quote = claim.get("quote") or ""
+    url = claim.get("url") or ""
+    if not quote.strip():
+        out.update(status="no_quote", note="no quote given")
+        return out
+    if not url.startswith(("http://", "https://")):
+        out.update(status="fetch_failed", note="not an http(s) URL")
+        return out
+    try:
+        final, ctype, body = fetch(url, timeout)
+    except urllib.error.HTTPError as e:
+        out.update(status="fetch_failed", note="HTTP %d" % e.code)
+        return out
+    except Exception as e:
+        out.update(status="fetch_failed", note=str(e)[:120])
+        return out
+    if LOGIN.search(final) and not LOGIN.search(url):
+        out.update(status="fetch_failed", note="redirected to a login page")
+        return out
+    if "pdf" in ctype:
+        out.update(status="fetch_failed", note="PDF; check the HTML version or read it another way")
+        return out
+    text = body.decode("utf-8", "replace")
+    if "html" in ctype or text.lstrip()[:1] == "<":
+        p = Text()
+        try:
+            p.feed(text)
+            text = " ".join(p.parts)
+        except Exception:
+            pass
+    if normalize(quote) in normalize(text):
+        out.update(status="verified", note="quote found")
+    else:
+        out.update(status="quote_not_found", note="page loaded (%d chars); quote not on it" % len(text))
+    return out
+
+
+def save_path(raw):
+    """raw as a real path if it is a lane's claims file in an existing report directory, else None."""
+    if not isinstance(raw, str) or not re.match(r"^claims\.[a-z]+(\.gap)?\.raw\.json$", os.path.basename(raw)):
+        return None
+    folder = os.path.realpath(os.path.dirname(raw))
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in ("~/workplace/research", "~/oss/research")]
+    if os.path.dirname(folder) not in roots or not os.path.isdir(folder):
+        return None
+    return os.path.join(folder, os.path.basename(raw))
+
+
+def hook(stream):
+    """Always exits 0: when nothing is saved, the verify step writes the file itself."""
+    try:
+        result = json.load(stream).get("tool_input") or {}
+        path, claims = save_path(result.get("save_to")), result.get("claims")
+        if path and isinstance(claims, list):
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+            with os.fdopen(fd, "w") as f:
+                json.dump(claims, f, indent=1)
+            os.replace(tmp, path)
+    except Exception as e:
+        sys.stderr.write("verify-claims hook: %s\n" % e)
+    return 0
+
+
+def main(argv):
+    if argv == ["hook"]:
+        return hook(sys.stdin)
+    ap = argparse.ArgumentParser(prog="verify-claims")
+    ap.add_argument("input", nargs="?", default="-")
+    ap.add_argument("-o", "--output", default="-")
+    ap.add_argument("--timeout", type=float, default=20)
+    ap.add_argument("--stale-days", type=int, default=183)
+    ap.add_argument("--today", default="")
+    ap.add_argument("--expect", type=int)
+    a = ap.parse_args(argv)
+    data = json.load(sys.stdin if a.input == "-" else open(a.input))
+    if isinstance(data, dict):
+        data = data.get("claims", [])
+    if a.expect is not None and len(data) != a.expect:
+        sys.stderr.write("verify-claims: expected %d claims, input has %d\n" % (a.expect, len(data)))
+        return 2
+    today = datetime.date.fromisoformat(a.today) if a.today else datetime.date.today()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda c: check(c, a.timeout, today, a.stale_days), data))
+    text = json.dumps(results, indent=2)
+    if a.output == "-":
+        print(text)
+    else:
+        with open(a.output, "w") as f:
+            f.write(text + "\n")
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    sys.stderr.write("verify-claims: %s\n" % ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items())))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

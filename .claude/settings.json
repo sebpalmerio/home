@@ -3,9 +3,8 @@
   "enabledPlugins": {
     "gopls-lsp@claude-plugins-official": true
   },
-  "env": {
-  },
-  "model": "us.anthropic.claude-opus-4-6-v1",
+  "env": {},
+  "model": "claude-opus-5-6",
   "permissions": {
     "allow": [
       "AskUserQuestion",
@@ -75,11 +74,85 @@
       "mcp__builder-mcp__SearchAcronymCentral",
       "mcp__builder-mcp__SkillsTool",
       "mcp__builder-mcp__TicketingReadActions",
-      "mcp__aws-knowledge__*"
+      "mcp__aws-knowledge__*",
+      "mcp__gopls__*",
+      "Bash(agent-gate:*)",
+      "Bash(verify-claims:*)",
+      "Bash(codex exec:*)"
     ]
   },
   "statusLine": {
     "command": "bash -lc '$HOME/.claude/statusline.sh'",
     "type": "command"
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/bin/agent-guard\"",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "StructuredOutput",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/bin/agent-gate\" hook result",
+            "timeout": 1800,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/bin/agent-gate\" hook post-edit",
+            "timeout": 300
+          }
+        ]
+      },
+      {
+        "matcher": "StructuredOutput",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/bin/verify-claims\" hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/bin/agent-gate\" hook stop",
+            "timeout": 1800
+          }
+        ]
+      }
+    ]
   }
 }

@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""agent-guard: Claude Code and Codex PreToolUse hook that blocks edits agents shouldn't make.
+
+Blocks (exit 2, reason on stderr):
+  - edits to *_test.go and testdata/ while the task phase is green
+  - edits to gate state (.agent/phase, task.json, evidence.json, allow/, gate/), .agent-gate.toml, lint config and CI workflows
+  - edits to an approved spec's proposal.md, delta.md or acceptance.json
+  - shell commands that do the same through sed -i, redirects, git checkout/restore, rm, mv, cp, apply_patch.
+    This is best effort: it matches paths as written in the command, so `cd .agent && rm phase` gets through
+  - `agent-gate allow` and `agent-gate spec approve --force` (those are for the user)
+  - commit and PR messages that fail style-lint or can't be read before the command runs. This covers git commit,
+    gh pr create/edit and the commands in ~/.claude/style-lint.local.json. It's best effort too: `bash -c` and
+    aliases get through
+
+Outside a task (no .agent/phase file) test edits are allowed, so interactive work is unaffected.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+PATHS = [
+    (r"\.agent/(phase|phase\.log|task\.json|evidence\.json|allow|gate)(?![\w.-])",
+     "gate state can only be changed through agent-gate"),
+    (r"\.agent-gate\.toml(?![\w.-])", "gate config is set by the user"),
+    (r"\.golangci\.(ya?ml|toml|json)(?![\w.-])", "lint config is set by the user"),
+    (r"\.github/workflows(?![\w.-])", "CI workflows are set by the user"),
+]
+PROTECTED = [(re.compile(r"(^|/)" + p), why) for p, why in PATHS]
+PROTECTED_IN_BASH = [(re.compile(r"(^|[\s/'\"=>])" + p), why) for p, why in PATHS]
+TEST = re.compile(r"(_test\.go$|(^|/)testdata/)")
+SPEC_FILES = ("proposal.md", "delta.md", "acceptance.json")
+MUTATE = re.compile(r"\bsed\s+(-[a-zA-Z]*i|--in-place)|\bperl\s+-[a-zA-Z]*i|\btee\b|\bgit\s+(checkout|restore)\b|"
+                    r"\b(rm|mv|cp|truncate)\s|\bpython3?\b.*\bopen\(.*['\"]w")
+
+PATCH_HEADER = re.compile(r"\*\*\* (?:(Add|Delete|Update) File|Move to): (.+)")
+APPLY_PATCH = re.compile(r"\bapply_?patch\b")
+# A patch with no end line runs to the end of the command, so patch_paths rejects it.
+SHELL_PATCH = re.compile(r"\*\*\* Begin Patch.*?(?:^\*\*\* End Patch|\Z)", re.S | re.M)
+CD = re.compile(r"""(?:^|[\s;&|('"])cd\s+("[^"]*"|'[^']*'|[^\s;&|]+)""")
+
+REDIRECT = re.compile(r""">>?[|&]?\s*((?:"[^"]*"|'[^']*'|[^\s;&|<>()"'])+)""")
+
+
+def redirect_targets(cmd):
+    """Files that cmd's redirects write to, without fd duplications (2>&1) and /dev/*."""
+    targets = [re.sub(r"[\"']", "", t) for t in REDIRECT.findall(cmd)]
+    return [t for t in targets if not re.match(r"^(\d+|-)$|^/dev/", t)]
+
+
+def patch_paths(patch):
+    """Paths a Codex apply_patch patch touches, move targets included. Raises ValueError if it can't be parsed."""
+    lines = patch.strip().split("\n")
+    if lines[0].strip() in ("<<EOF", "<<'EOF'", '<<"EOF"') and lines[-1].endswith("EOF"):
+        lines = lines[1:-1]
+    if len(lines) < 2 or lines[0].strip() != "*** Begin Patch" or lines[-1].strip() != "*** End Patch":
+        raise ValueError("can't parse the patch: missing *** Begin Patch or *** End Patch")
+    paths, updating = [], False
+    for line in lines[1:-1]:
+        # Codex accepts indented headers, except in an update, where a leading space marks a context line.
+        text = line.rstrip() if updating else line.strip()
+        header = PATCH_HEADER.match(text)
+        if header:
+            paths.append(header.group(2))
+            updating = header.group(1) not in ("Add", "Delete")
+        elif updating:
+            if text and line[0] not in " +-@" and text != "*** End of File":
+                raise ValueError("can't parse the patch line %r" % text)
+        elif not line.startswith("+") and not text.startswith("*** Environment ID:"):
+            raise ValueError("can't parse the patch line %r" % text)
+    return paths
+
+
+def shell_patch_paths(cmd, cwd):
+    """Paths touched by patches that cmd passes to apply_patch, resolved against cwd and any cd before them."""
+    if not APPLY_PATCH.search(cmd):
+        return []
+    paths, end = [], 0
+    for m in SHELL_PATCH.finditer(cmd):
+        for d in CD.findall(cmd[end:m.start()]):
+            cwd = os.path.join(cwd, os.path.expanduser(d.strip("\"'")))
+        paths += [os.path.join(cwd, p) for p in patch_paths(m.group(0))]
+        end = m.end()
+    return paths
+
+
+def toplevel(path):
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    while d and not os.path.isdir(d):
+        d = os.path.dirname(d)
+    if not d:
+        return None
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=d, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True)
+    except OSError:
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def phase(top):
+    try:
+        with open(os.path.join(top, ".agent", "phase")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def approved_spec(path):
+    d = os.path.dirname(path)
+    return os.path.basename(path) in SPEC_FILES and os.path.exists(os.path.join(d, ".approved"))
+
+
+def check_path(path):
+    path = os.path.abspath(path)
+    top = toplevel(path)
+    rel = os.path.relpath(path, top) if top else path
+    if top:
+        for rx, why in PROTECTED:
+            if rx.search(rel):
+                return "%s: %s" % (rel, why)
+    if approved_spec(path):
+        return "%s: the spec is approved and locked; ask the user to change it" % os.path.basename(path)
+    if top and TEST.search(rel) and phase(top) == "green":
+        return ("%s: test edits are blocked in the green phase. If a test contradicts the spec, stop and write "
+                ".agent/BLOCKED.md explaining the conflict; to add tests, run `agent-gate -C %s phase red` first "
+                "(this is recorded)" % (rel, top))
+    return None
+
+
+def check_bash(cmd, cwd):
+    run_gate = r"(^|[;&|(]\s*)(\S*/)?agent-gate\b[^;&|]*"
+    if re.search(run_gate + r"\ballow\b", cmd):
+        return "`agent-gate allow` is for the user, not agents"
+    if re.search(run_gate + r"\bspec\s+approve\b[^;&|]*--force", cmd):
+        return "re-approving a changed spec is for the user"
+    for path in shell_patch_paths(cmd, cwd):
+        reason = check_path(path)
+        if reason:
+            return reason
+    if re.match(r"^\s*(\S*/)?agent-gate\b", cmd) and not re.search(r"[;&|>]", cmd):
+        return None
+    written = cmd if MUTATE.search(cmd) else "\n".join(redirect_targets(cmd))
+    if not written:
+        return None
+    for rx, why in PROTECTED_IN_BASH:
+        if rx.search(written):
+            return why
+    if re.search(r"\.approved\b", written):
+        return "gate state can only be changed through agent-gate"
+    if re.search(r"\b(proposal\.md|delta\.md|acceptance\.json)\b", written):
+        for m in re.finditer(r"([^\s'\"]*(?:proposal\.md|delta\.md|acceptance\.json))", written):
+            p = m.group(1)
+            p = p if os.path.isabs(p) else os.path.join(cwd, p)
+            if approved_spec(os.path.abspath(p)):
+                return "the spec is approved and locked; ask the user to change it"
+    if re.search(r"_test\.go\b|testdata/", written):
+        dirs = {cwd}
+        for m in re.finditer(r"(?:-C\s+|cd\s+)?((?:/|~)[^\s'\";&|]+)", cmd):
+            dirs.add(os.path.expanduser(m.group(1)))
+        for d in dirs:
+            top = toplevel(d)
+            if top and phase(top) == "green":
+                return ("shell edits to tests are blocked in the green phase (%s); run `agent-gate -C %s phase red` "
+                        "first if you are adding tests" % (top, top))
+    return None
+
+
+MESSAGE_COMMANDS = [
+    {"command": "git commit", "kind": "commit", "message_flags": ["-m", "--message"], "file_flags": ["-F", "--file"]},
+    {"command": "gh pr create", "kind": "pr", "message_flags": ["-b", "--body"], "file_flags": ["-F", "--body-file"]},
+    {"command": "gh pr edit", "kind": "pr", "message_flags": ["-b", "--body"], "file_flags": ["-F", "--body-file"]},
+]
+LOCAL_CONFIG = "~/.claude/style-lint.local.json"
+STYLE_LINT = os.path.join(os.path.dirname(os.path.realpath(__file__)), "style-lint")
+
+# Stands in for text that's only known once the command runs, such as variables and command output.
+UNKNOWN = "\0"
+REDIRECT_OP = re.compile(r"(?:\d*|&)(<<<|<<-?|<[&>]?|>[>&|]?)(?!\()[ \t]*")
+ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+VARIABLE = re.compile(r"\$(\w+|\{[^}]*\}|[@*#?$!-])")
+PREFIX = re.compile(r"\w+\+?=|(then|do|else|if|while|until|!|\{|time|env|command|exec)$")
+GLOBAL_VALUE_FLAGS = ("-C", "-c", "--git-dir", "--work-tree", "-R", "--repo")
+# Short flags without a value that can come before a message flag, as in `git commit -am`.
+BOOLEAN_FLAGS = "adefinopqsvwz"
+FILE_WRITERS = ("tee", "cp", "mv")
+
+
+def file_path(path, cwd):
+    """The normalized path a command run in cwd would use."""
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(path)))
+
+
+def written_files(name, args):
+    """The paths tee, cp or mv changes. A trailing slash means everything under that path."""
+    paths = [a for a in args if not a.startswith("-")]
+    if name == "tee" or not paths:
+        return paths
+    dest = (flag_values(args, ["-t", "--target-directory"]) or paths[-1:])[0].rstrip("/") or "/"
+    files = [dest]
+    for source in paths:
+        base = os.path.basename(source)
+        # Globs, variables, `dir/` and `dir/.` can put any name in the destination.
+        known = base not in ("", ".", "..") and not re.search(r"[*?\[{\0]", base)
+        if source.rstrip("/") != dest:
+            files.append(os.path.join(dest, base, "") if known else os.path.join(dest, ""))
+    return files + paths if name == "mv" else files
+
+
+class Command:
+    """One simple command with its stdin, the directory it runs in and the files written before it."""
+
+    def __init__(self, cwd):
+        self.words, self.stdin, self.cwd, self.written = [], UNKNOWN, cwd, set()
+
+
+class Shell:
+    """Splits a shell command line into simple commands, expanding heredocs and `$(cat file)`."""
+
+    def __init__(self, src, cwd):
+        self.src, self.pos, self.cwd = src, 0, cwd
+        self.commands, self.written = [], set()
+        self.parse()
+
+    def read(self, path, cwd, written):
+        """The file's text, or UNKNOWN if it can't be read or is in written."""
+        path = file_path(path, cwd)
+        rewritten = path in written or any(w.endswith("/") and path.startswith(w) for w in written)
+        if UNKNOWN in path or rewritten or not os.path.isfile(path):
+            return UNKNOWN
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def until(self, end, start):
+        """The text from start to end, moving past end."""
+        i = self.src.find(end, start)
+        i = len(self.src) if i < 0 else i
+        self.pos = i + len(end)
+        return self.src[start:i]
+
+    def parse(self, close=""):
+        """Record the commands up to close and return their output if it's known."""
+        cwd, level, heredocs, cmd = self.cwd, [], [], Command(self.cwd)
+        while True:
+            c = self.src[self.pos:self.pos + 1]
+            redirect = REDIRECT_OP.match(self.src, self.pos)
+            if redirect:
+                self.pos = redirect.end()
+                op, (target, quoted) = redirect.group(1), self.word()
+                if op == "<<<":
+                    cmd.stdin = target + "\n"
+                elif op.startswith("<<"):
+                    heredocs.append((cmd, target, op == "<<-", quoted))
+                elif op == "<":
+                    cmd.stdin = self.read(target, self.cwd, self.written)
+                elif op.startswith(">"):
+                    self.written.add(file_path(target, self.cwd))
+            elif c and c in " \t":
+                self.pos += 1
+            elif self.src.startswith("\\\n", self.pos):
+                self.pos += 2
+            elif c == "#":
+                self.until("\n", self.pos)
+                self.pos -= 1
+            elif c and c not in "\n;&|()":
+                cmd.words.append(self.word()[0])
+            else:
+                self.pos += 1
+                if c == "(":
+                    self.parse(")")
+                    continue
+                if cmd.words:
+                    level.append(cmd)
+                    self.commands.append(cmd)
+                    cmd.written = set(self.written)
+                    for name in FILE_WRITERS:
+                        args = (command_args(cmd, [name]) or ([],))[0]
+                        for f in written_files(name, args):
+                            path = file_path(f, self.cwd)
+                            self.written.update([path, os.path.join(path, "")] if f.endswith("/") else [path])
+                    if cmd.words[0] == "cd":
+                        self.cwd = os.path.join(self.cwd, os.path.expanduser((cmd.words[1:] or ["~"])[-1]))
+                cmd = Command(self.cwd)
+                if c == "\n":
+                    for owner, delim, tabs, quoted in heredocs:
+                        owner.stdin = self.heredoc(delim, tabs, quoted)
+                    heredocs = []
+                if not c or c == close:
+                    break
+        self.cwd = cwd
+        if len(level) == 1 and level[0].words[0] == "cat":
+            files = level[0].words[1:]
+            return "".join(self.read(f, level[0].cwd, level[0].written) for f in files) if files else level[0].stdin
+        return UNKNOWN
+
+    def heredoc(self, delim, tabs, quoted):
+        """Consume a heredoc body and return its text."""
+        body = ""
+        while self.pos < len(self.src):
+            line = self.until("\n", self.pos)
+            line = line.lstrip("\t") if tabs else line
+            if line == delim:
+                break
+            body += line + "\n"
+        if quoted:
+            return body
+        if re.search(r"(?<!\\)(\$[\w{(]|`)", body):
+            return UNKNOWN
+        return re.sub(r"\\([$`\\])", r"\1", body)
+
+    def word(self):
+        """Consume a word and return its text and whether any of it was quoted."""
+        text, quoted = "", False
+        while self.pos < len(self.src):
+            c = self.src[self.pos]
+            ansi = ANSI_C.match(self.src, self.pos)
+            if self.src[self.pos:self.pos + 2] in ("<(", ">("):
+                self.pos += 2
+                self.parse(")")
+                text += UNKNOWN
+            elif c in " \t\n;&|()<>":
+                break
+            elif ansi:
+                self.pos = ansi.end()
+                text += re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), ansi.group(1),
+                               flags=re.S)
+                quoted = True
+            elif c == "'":
+                text += self.until("'", self.pos + 1)
+                quoted = True
+            elif c == '"':
+                text += self.double_quoted()
+                quoted = True
+            elif c == "\\":
+                text += self.src[self.pos + 1:self.pos + 2].strip("\n")
+                self.pos += 2
+                quoted = True
+            elif c in "$`":
+                text += self.expansion()
+            else:
+                text += c
+                self.pos += 1
+        return text, quoted
+
+    def double_quoted(self):
+        text = ""
+        self.pos += 1
+        while self.pos < len(self.src):
+            c = self.src[self.pos]
+            if c == '"':
+                self.pos += 1
+                break
+            if c == "\\":
+                escaped = self.src[self.pos + 1:self.pos + 2]
+                text += escaped.strip("\n") if escaped in '$`"\\\n' else c + escaped
+                self.pos += 2
+            elif c in "$`":
+                text += self.expansion()
+            else:
+                text += c
+                self.pos += 1
+        return text
+
+    def expansion(self):
+        """Consume a `$` or backquote expansion and return its text if it's known."""
+        if self.src.startswith("$(", self.pos):
+            self.pos += 2
+            return self.parse(")").rstrip("\n")
+        if self.src[self.pos] == "`":
+            self.until("`", self.pos + 1)
+            return UNKNOWN
+        variable = VARIABLE.match(self.src, self.pos)
+        self.pos = variable.end() if variable else self.pos + 1
+        return UNKNOWN if variable else "$"
+
+
+def message_commands():
+    """The built-in message commands plus the local ones."""
+    try:
+        with open(os.path.expanduser(LOCAL_CONFIG), encoding="utf-8") as f:
+            local = json.load(f)["commands"]
+        return MESSAGE_COMMANDS + [{k: c[k] for k in MESSAGE_COMMANDS[0]} for c in local]
+    except FileNotFoundError:
+        return MESSAGE_COMMANDS
+    except (ValueError, KeyError, TypeError) as e:
+        raise ValueError("can't use %s: %r" % (LOCAL_CONFIG, e))
+
+
+def command_args(cmd, name):
+    """The arguments after name and the directory they apply to, or None if cmd is another command."""
+    words, cwd = list(cmd.words), cmd.cwd
+    while words and PREFIX.match(words[0]):
+        words.pop(0)
+    if not words or os.path.basename(words.pop(0)) != name[0]:
+        return None
+    for sub in name[1:]:
+        while words and words[0].startswith("-"):
+            flag = words.pop(0)
+            if flag in GLOBAL_VALUE_FLAGS and words:
+                value = words.pop(0)
+                if flag == "-C":
+                    cwd = os.path.join(cwd, os.path.expanduser(value))
+        if not words or words.pop(0) != sub:
+            return None
+    return words, cwd
+
+
+def flag_values(args, flags):
+    """Values given to any of flags, as `--flag v`, `--flag=v`, `-f v`, `-fv` or `-af v`."""
+    values = []
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        for flag in flags:
+            if flag.startswith("--"):
+                m = re.match(re.escape(flag) + r"(?:=(.*))?$", arg, re.S)
+            else:
+                m = re.match(r"-[%s]*%s(.+)?$" % (BOOLEAN_FLAGS, re.escape(flag[1:])), arg, re.S)
+            if m:
+                values.append(m.group(1) if m.group(1) is not None else "".join(args[i + 1:i + 2]))
+    return values
+
+
+def check_messages(line, cwd):
+    """Run style-lint on the messages that line passes to git, gh and the local commands."""
+    specs = [s for s in message_commands() if all(w in line for w in s["command"].split())]
+    if not specs:
+        return None
+    shell = Shell(line, cwd)
+    for cmd in shell.commands:
+        for spec in specs:
+            found = command_args(cmd, spec["command"].split())
+            if not found:
+                continue
+            args, base = found
+            parts = flag_values(args, spec["message_flags"])
+            parts += [cmd.stdin if f == "-" else shell.read(f, base, cmd.written)
+                      for f in flag_values(args, spec["file_flags"])]
+            if not parts:
+                continue
+            text = "\n\n".join(parts)
+            if UNKNOWN in text:
+                return ("couldn't read the `%s` message before it runs. Pass it literally, in a quoted heredoc, or in "
+                        "a file written by an earlier command" % spec["command"])
+            lint = subprocess.run([sys.executable, STYLE_LINT, "--kind", spec["kind"]], input=text,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+            if lint.returncode and not lint.stdout:
+                raise RuntimeError("style-lint failed: %s" % lint.stderr.strip())
+            if lint.returncode:
+                return "the `%s` message breaks the style rules:\n%s" % (spec["command"], lint.stdout.rstrip())
+    return None
+
+
+BYPASS = "start claude or codex with AGENT_HOOKS_OFF=1 to bypass while fixing the guard"
+
+
+def main():
+    if os.environ.get("AGENT_HOOKS_OFF") == "1":
+        return 0
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        sys.stderr.write("agent-guard: couldn't read the hook input, so blocking (%s)\n" % BYPASS)
+        return 2
+    try:
+        tool = payload.get("tool_name", "")
+        ti = payload.get("tool_input") or {}
+        cwd = payload.get("cwd") or os.getcwd()
+        if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            path = ti.get("file_path") or ti.get("notebook_path")
+            reason = check_path(path if os.path.isabs(path) else os.path.join(cwd, path)) if path else None
+        elif tool == "apply_patch":
+            reasons = [check_path(os.path.join(cwd, p)) for p in patch_paths(ti.get("command"))]
+            reason = next((r for r in reasons if r), None)
+        elif tool == "Bash":
+            reason = check_bash(ti.get("command", ""), cwd) or check_messages(ti.get("command", ""), cwd)
+        else:
+            reason = None
+    except Exception as e:  # fail closed: an unchecked edit is worse than a blocked one
+        sys.stderr.write("agent-guard error, blocking: %s (%s)\n" % (e, BYPASS))
+        return 2
+    if reason:
+        sys.stderr.write("agent-guard: %s\n" % reason)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

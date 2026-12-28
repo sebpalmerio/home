@@ -1,0 +1,1997 @@
+#!/usr/bin/env python3
+"""agent-gate: deterministic checks for agent-written Go changes.
+
+Modes:
+  fast FILE            gofmt + vet on FILE's package, comment check on FILE
+  handoff              the quick tier the result hook runs: spec, build+vet, comments, test integrity, lint, tests of
+                       the changed Go packages and their direct importers, and test_cmd_fast; writes
+                       .agent/handoff.json. Tests that take longer than handoff_timeout are left to full.
+  full                 handoff's checks with race tests of everything that depends on the change and test_cmd, plus
+                       checks, CRD compatibility, generate_cmd, test value and acceptance checks; writes
+                       .agent/evidence.json. At most two run at once on a machine. Doesn't run mutation tests.
+  final [--json]       succeed only if the last full run passed on exactly what is committed now
+  ci --base REF        full for CI: diffs against the merge base with REF, without the cache or the task phase
+  mutate               gremlins on changed packages; re-checks low-value tests
+  report [--json]      print the GATE block from .agent/evidence.json
+  phase red|green|show set or show the task phase
+  task init            record the task (base, spec) for a worktree
+  spec check|approve DIR
+  allow test-deletion REASON   (human only; agent-guard blocks agents)
+  hook post-edit|result|stop   Claude Code and Codex hook entrypoints (JSON on stdin)
+
+handoff and full run only the spec, build+vet, comments, test integrity and new-test checks in the red phase. They
+reuse an earlier verdict while the files, base, phase, settings and tools stay the same, also after a commit.
+
+Run from anywhere with -C DIR; DIR's git toplevel is the gated tree.
+
+Hooks run without anyone asking, so they take the test_cmd, test_cmd_fast, checks and generate_cmd strings from
+the default branch. Those commands and the Go tests still run the gated tree's code (its Makefile, scripts,
+tests): don't work in a checkout whose code you wouldn't run.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+VERSION = "3"
+MAX_HOOK_LINES = 20
+# Full runs that may execute at once for this user on this machine.
+FULL_RUNS = 2
+
+DEFAULTS = {
+    "base": "",
+    "spec_dir": ".agent/specs",
+    "min_free_gb": 5,
+    "test_timeout": "15m",
+    "test_cmd": "",
+    "test_cmd_fast": "",
+    "handoff_timeout": "90s",
+    "result_tier": "handoff",
+    "checks": [],
+    "generate_cmd": "",
+    "test_importers": True,
+    "skip_packages": [],
+    "low_value": "fail",
+    "comment_density": 0.10,
+    "comment_min_lines": 4,
+    "doc_max_lines_exported": 2,
+    "doc_max_lines_unexported": 1,
+    "inline_block_max": 2,
+    "lint": True,
+    "mutate_timeout": "10m",
+    "stop_cap": 3,
+    "result_cap": 4,
+}
+
+
+# ---------------------------------------------------------------- utilities
+
+# Why a failure may say nothing about the tree: a command that timed out or was missing, a full disk, inputs that
+# changed during the run. Failures with one aren't cached.
+UNSETTLED = []
+
+
+def run(cmd, cwd, timeout=None, env=None):
+    start = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, env=env, universal_newlines=True)
+        if p.returncode and "panic: test timed out after" in p.stdout:
+            UNSETTLED.append(cmd)
+        return p.returncode, p.stdout, round(time.time() - start, 1)
+    except subprocess.TimeoutExpired as e:
+        UNSETTLED.append(cmd)
+        out = e.output if isinstance(e.output, str) else (e.output or b"").decode("utf-8", "replace")
+        return 124, out + "\n[timed out]", round(time.time() - start, 1)
+    except FileNotFoundError as e:
+        UNSETTLED.append(cmd)
+        return 127, str(e), 0.0
+
+
+def run_quick(cmd, cwd, deadline):
+    """run() until deadline, then kill cmd with everything it started and return None as the exit code."""
+    start = time.time()
+    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         universal_newlines=True, start_new_session=True)
+    try:
+        out, code = p.communicate(timeout=max(deadline - start, 0.1))[0], p.returncode
+    except subprocess.TimeoutExpired:
+        out, code = "", None
+    finally:
+        if p.returncode is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+    return code, out, round(time.time() - start, 1)
+
+
+def git(args, cwd, check=True):
+    code, out, _ = run(["git"] + args, cwd)
+    if check and code != 0:
+        raise RuntimeError("git %s: %s" % (" ".join(args), out.strip()))
+    return out if code == 0 else None
+
+
+def toplevel(path):
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    while d and not os.path.isdir(d):
+        d = os.path.dirname(d)
+    if not d:
+        return None
+    out = git(["rev-parse", "--show-toplevel"], d, check=False)
+    return out.strip() if out else None
+
+
+def main_worktree(top):
+    common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], top).strip()
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else common
+
+
+def seconds(spec):
+    m = re.match(r"^(\d+)([smh]?)$", str(spec).strip())
+    if not m:
+        return 900
+    n, unit = int(m.group(1)), m.group(2)
+    return n * {"": 1, "s": 1, "m": 60, "h": 3600}[unit]
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def sha256(*parts):
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p.encode("utf-8") if isinstance(p, str) else p)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------ config
+
+def _toml_value(raw):
+    raw = raw.strip()
+    if raw in ("true", "false"):
+        return raw == "true"
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        return [_toml_value(x) for x in re.findall(r'"(?:\\.|[^"\\])*"|\'[^\']*\'|[^,\s]+', inner)] if inner else []
+    if raw[:1] == '"':
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw[1:-1]
+    if raw[:1] == "'":
+        return raw[1:-1]
+    try:
+        return float(raw) if "." in raw else int(raw)
+    except ValueError:
+        return raw
+
+
+TOML_COMMENT = re.compile(r"""^((?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'#])*)#.*$""")
+
+
+def parse_config(text):
+    cfg = dict(DEFAULTS)
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z_][\w-]*)\s*=\s*(.+)$", TOML_COMMENT.sub(r"\1", line).strip())
+        if m:
+            key, value = m.group(1), _toml_value(m.group(2))
+            if isinstance(DEFAULTS.get(key), list) and not isinstance(value, list):
+                value = [value] if value else []
+            cfg[key] = value
+    return cfg
+
+
+def load_config(top):
+    return parse_config(_read(os.path.join(top, ".agent-gate.toml")))
+
+
+# ------------------------------------------------------------- repo state
+
+class Tree(object):
+    """The gated working tree: toplevel, base, and what changed."""
+
+    def __init__(self, top, from_hook=False, ci_base=None, tier="full"):
+        self.top = top
+        self.ci_base = ci_base
+        self.tier = tier
+        self.key = None
+        self.deadline = None
+        self.cfg = load_config(top)
+        self.untrusted = {}
+        self.state = os.path.join(top, ".agent")
+        self.gate_dir = os.path.join(self.state, "gate")
+        self.evidence_path = os.path.join(self.state, "handoff.json" if tier == "handoff" else "evidence.json")
+        self.task = read_json(os.path.join(self.state, "task.json"), {}) or {}
+        self._phase = _read(os.path.join(self.state, "phase")).strip() if ci_base is None else ""
+        self.head = git(["rev-parse", "HEAD"], top).strip()
+        if from_hook:
+            self._trust_commands()
+        self.base = self._base()
+        self.changes = self._changes()
+
+    def start_clock(self):
+        """Give the hand-off tier's tests handoff_timeout from now."""
+        if self.tier == "handoff":
+            self.deadline = time.time() + seconds(self.cfg["handoff_timeout"])
+
+    def _base(self):
+        if self.ci_base is not None:
+            out = git(["merge-base", "HEAD", self.ci_base], self.top, check=False)
+            if not out:
+                raise RuntimeError("no merge base between HEAD and %r; fetch it with full history" % self.ci_base)
+            return out.strip()
+        ref = os.environ.get("AGENT_GATE_BASE") or self.cfg.get("base") or self.task.get("base")
+        if ref:
+            out = git(["rev-parse", "--verify", ref + "^{commit}"], self.top, check=False)
+            if out:
+                return out.strip()
+        return self._default_base() or self.head
+
+    def _default_base(self):
+        for ref in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+            if git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], self.top, check=False):
+                mb = git(["merge-base", "HEAD", ref], self.top, check=False)
+                if mb:
+                    return mb.strip()
+        return None
+
+    def _trust_commands(self):
+        """Replace commands this branch added or changed with the default branch's."""
+        ref = self._default_base()
+        text = git(["show", ref + ":.agent-gate.toml"], self.top, check=False) if ref else None
+        trusted = parse_config(text or "")
+        for key in ("test_cmd_fast",) if self.tier == "handoff" else ("test_cmd", "checks", "generate_cmd"):
+            if self.cfg[key] != trusted[key]:
+                self.untrusted[key], self.cfg[key] = str(self.cfg[key]), trusted[key]
+
+    def _changes(self):
+        files = {}
+        out = git(["diff", "--name-status", "--no-renames", self.base], self.top) or ""
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2:
+                files[parts[-1]] = parts[0][0]
+        out = git(["ls-files", "--others", "--exclude-standard"], self.top) or ""
+        for p in out.splitlines():
+            files[p] = "A"
+        return {p: s for p, s in files.items() if not p.startswith((".agent/", ".worktrees/"))}
+
+    def go_files(self, include_deleted=False):
+        return sorted(p for p, s in self.changes.items()
+                      if p.endswith(".go") and (include_deleted or s != "D"))
+
+    def gated_files(self):
+        """Changed paths that can affect a Go build or test, deletions included."""
+        return sorted(p for p in self.changes
+                      if p.endswith(".go") or (module_root(self.top, p) and (
+                          os.path.basename(p) in ("go.mod", "go.sum") or "/testdata/" in "/" + p)))
+
+    def phase(self):
+        """The task phase as it was when this Tree was made, so a run's key, checks and evidence agree on it."""
+        return self._phase
+
+    def written_paths(self):
+        """The spec's files that a passing task writes, relative to the toplevel; none when the spec is outside it."""
+        sd = self.spec_dir()
+        names = ["acceptance.json"]
+        marker = os.path.join(sd or "", ".shipped")
+        # Only the empty marker is the task's own; anything else in its place is content to gate.
+        if not os.path.lexists(marker) or (os.path.isfile(marker) and not os.path.islink(marker)
+                                           and not os.path.getsize(marker)):
+            names.append(".shipped")
+        rels = [os.path.relpath(os.path.join(os.path.realpath(sd), n), self.top) for n in names] if sd else []
+        return [r for r in rels if not r.startswith("..")]
+
+    def hashes(self):
+        """(git tree hash of the working files, the same without written_paths)."""
+        # update-index rejects paths below a directory that became a symlink, so drop what's gone first.
+        cmd = ("set -o pipefail; git diff-files --diff-filter=D --name-only -z | "
+               "git update-index --force-remove -z --stdin && { git ls-files -cz && "
+               "git ls-files -oz --exclude-standard -- . ':!.agent' ':!.worktrees'; } | "
+               "git -c core.safecrlf=false update-index --add --remove --replace --ignore-skip-worktree-entries "
+               "-z --stdin && git write-tree")
+        rels = self.written_paths()
+        if rels:
+            cmd += ' && git update-index --force-remove -- "$@" && git write-tree'
+        index = git(["rev-parse", "--path-format=absolute", "--git-path", "index"], self.top).strip()
+        with tempfile.TemporaryDirectory(prefix="agent-gate-") as tmp:
+            scratch = os.path.join(tmp, "index")
+            # Git compares file times with the index's own to spot edits made just after it was written, so keep them.
+            shutil.copy2(index, scratch)
+            code, out, _ = run(["bash", "-c", cmd, "bash"] + rels, self.top, env=dict(os.environ, GIT_INDEX_FILE=scratch))
+        if code:
+            raise RuntimeError("can't hash the working tree: %s" % out.strip()[-300:])
+        found = re.findall(r"^[0-9a-f]{40,64}$", out, re.M)
+        return found[0], found[-1]
+
+    def tree_key(self, content):
+        """Cache key over the inputs of a verdict; content is the hash of the working files."""
+        cfg = json.dumps(self.cfg, sort_keys=True)
+        allow_dir = os.path.join(self.state, "allow")
+        if os.path.isdir(allow_dir):
+            cfg += "".join(sorted(os.listdir(allow_dir)))
+        spec = ""
+        sd = self.spec_dir()
+        if sd:
+            entries = read_json(os.path.join(sd, "acceptance.json"))
+            if isinstance(entries, list):
+                entries = [without_results(e) if isinstance(e, dict) else e for e in entries]
+            spec = json.dumps([sd, entries] + [_read(os.path.join(sd, n)) for n in (
+                "proposal.md", "delta.md", "tasks.md", ".approved")], sort_keys=True)
+        written = self.written_paths()
+        changes = {p: s for p, s in self.changes.items() if p not in written}
+        valuable = _read(os.path.join(self.gate_dir, "valuable.json"))
+        go = run(["go", "env", "GOVERSION", "GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED", "GOEXPERIMENT", "GODEBUG",
+                  "GOWORK"], self.top)[1]
+        return sha256(_read(__file__), self.tier, self.base, content, json.dumps(changes, sort_keys=True), cfg,
+                      self.phase(), spec, valuable, json.dumps(self.untrusted, sort_keys=True), go,
+                      *[tool_id(t) for t in ("golangci-lint", "inquisitor", "crdify")])
+
+    def spec_dir(self):
+        sd = self.task.get("spec")
+        if sd and os.path.isdir(sd):
+            return sd
+        return None
+
+    def added_lines(self, path):
+        """Line numbers (1-based) added in path, and removed line texts."""
+        on_base = git(["cat-file", "-e", "%s:%s" % (self.base, path)], self.top, check=False) is not None
+        if self.changes.get(path) == "A" and not on_base:
+            n = len(_read(os.path.join(self.top, path)).splitlines())
+            return set(range(1, n + 1)), []
+        out = git(["diff", "-U0", "--no-color", self.base, "--", path], self.top, check=False) or ""
+        added, removed, cur = set(), [], 0
+        for line in out.splitlines():
+            m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+            if m:
+                cur = int(m.group(1))
+                continue
+            if line.startswith("+++") or line.startswith("---"):
+                continue
+            if line.startswith("+"):
+                added.add(cur)
+                cur += 1
+            elif line.startswith("-"):
+                removed.append(line[1:])
+        if not out and self.changes.get(path) == "A":
+            n = len(_read(os.path.join(self.top, path)).splitlines())
+            added = set(range(1, n + 1))
+        return added, removed
+
+    def base_text(self, path):
+        out = git(["show", "%s:%s" % (self.base, path)], self.top, check=False)
+        return out or ""
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def tool_id(name):
+    """Path, size and modification time of an installed tool; empty when it isn't on PATH."""
+    path = shutil.which(name)
+    if not path:
+        return ""
+    st = os.stat(path)
+    return "%s %d %d" % (os.path.realpath(path), st.st_size, st.st_mtime_ns)
+
+
+def is_generated(text):
+    head = "\n".join(text.splitlines()[:10])
+    return "Code generated" in head and "DO NOT EDIT" in head
+
+
+def module_root(top, rel):
+    d = os.path.dirname(os.path.join(top, rel))
+    while d.startswith(top):
+        if os.path.exists(os.path.join(d, "go.mod")):
+            return d
+        if d == top:
+            break
+        d = os.path.dirname(d)
+    return None
+
+
+def packages_by_module(top, files, cfg):
+    """{module dir: packages to check}. Importers stand in for a removed package, and a go.mod or go.sum change
+    selects the whole module."""
+    mods, removed = {}, {}
+    skip = [re.compile(p) for p in cfg.get("skip_packages") or []]
+    for rel in files:
+        mod = module_root(top, rel)
+        if not mod:
+            continue
+        pkgs = mods.setdefault(mod, set())
+        if os.path.basename(rel) in ("go.mod", "go.sum"):
+            pkgs |= set(p for p, _ in list_packages(mod)) or {"./..."}
+            continue
+        d = os.path.dirname(os.path.join(top, re.sub(r"(^|/)testdata/.*", r"\1x", rel)))
+        pkg = "./" + os.path.relpath(d, mod) if d != mod else "."
+        if os.path.isdir(d) and any(n.endswith(".go") for n in os.listdir(d)):
+            pkgs.add(pkg)
+        elif rel.endswith(".go"):
+            removed.setdefault(mod, set()).add(pkg)
+    for mod, gone in removed.items():
+        mods[mod] |= importers(mod, gone)
+    mods = {mod: set(p for p in pkgs if not any(s.search(p) for s in skip)) for mod, pkgs in mods.items()}
+    return {mod: pkgs for mod, pkgs in mods.items() if pkgs}
+
+
+# ------------------------------------------------------------------ checks
+
+class Result(object):
+    def __init__(self, name, cmd="", code=0, secs=0.0, summary="", errors=None, warnings=None):
+        self.name, self.cmd, self.code, self.secs = name, cmd, code, secs
+        self.summary, self.errors, self.warnings = summary, errors or [], warnings or []
+
+    @property
+    def ok(self):
+        return not self.errors
+
+    def to_dict(self):
+        return {"name": self.name, "cmd": self.cmd, "exit": self.code, "seconds": self.secs,
+                "summary": self.summary, "errors": self.errors, "warnings": self.warnings,
+                "ok": self.ok}
+
+
+NARRATION = [
+    (re.compile(r"^\s*(step\s+\d+\b|first,|then,|next,|finally,|now\s+(we|i)\b)", re.I), "narrates steps"),
+    (re.compile(r"^\s*(added|fixed|updated|changed|removed|refactored|moved|renamed)\b", re.I),
+     "describes the change history"),
+    (re.compile(r"\b(per (the )?(review|spec|task|issue|ticket|request)|as requested|address(es|ed)? "
+                r"(the )?(review|feedback|comment))\b", re.I), "references the task or review"),
+    (re.compile(r"\b(guarantees?|guaranteed|never fails|always ensures|is always safe)\b", re.I),
+     "claims a guarantee"),
+    (re.compile(r"\bthis (function|method|code|change|test|helper) (will|now|is used to|handles)\b", re.I),
+     "narrates what the code does"),
+]
+DIRECTIVE = re.compile(r"^//(go:|nolint|line |\+|export |sys )|^//\s*\+kubebuilder|^//\s*\+k8s")
+DECL_FUNC = re.compile(r"^func\s+(\([^)]*\)\s*)?([A-Za-z_]\w*)")
+DECL_TOP = re.compile(r"^(type|var|const)\s+([A-Za-z_]\w*)")
+DECL_FIELD = re.compile(r"^\s+([A-Za-z_]\w*)(\s*,\s*\w+)*\s+[\w\*\[\]\.\(\)\{\}]+")
+
+
+def comment_findings(path, text, added, cfg):
+    """Return (errors, inline_added, code_added) for added comment lines in a Go file."""
+    errors = []
+    if is_generated(text):
+        return errors, 0, 0
+    lines = text.splitlines()
+    kinds = []  # 'c' comment, 'b' blank, 'x' code
+    in_block = False
+    for ln in lines:
+        s = ln.strip()
+        if in_block:
+            kinds.append("c")
+            if "*/" in s:
+                in_block = False
+        elif s.startswith("/*"):
+            kinds.append("c")
+            in_block = "*/" not in s[2:]
+        elif s.startswith("//"):
+            kinds.append("d" if DIRECTIVE.match(s) else "c")
+        elif not s:
+            kinds.append("b")
+        else:
+            kinds.append("x")
+    # leading license / package doc block before `package`
+    pkg_line = next((i for i, ln in enumerate(lines) if ln.startswith("package ")), len(lines))
+    code_added = sum(1 for i in added if 0 < i <= len(lines) and kinds[i - 1] == "x")
+    inline_added = 0
+    i = 0
+    while i < len(lines):
+        if kinds[i] != "c":
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(lines) and kinds[j + 1] == "c":
+            j += 1
+        block = range(i + 1, j + 2)  # 1-based line numbers
+        new = [n for n in block if n in added]
+        if new and i >= pkg_line:
+            nxt = lines[j + 1] if j + 1 < len(lines) else ""
+            kind, name = "inline", ""
+            m = DECL_FUNC.match(nxt) or DECL_TOP.match(nxt)
+            if m:
+                kind, name = "doc", m.group(2)
+            elif DECL_FIELD.match(nxt) and not nxt.strip().startswith(("return", "if ", "for ", "case ")):
+                fm = DECL_FIELD.match(nxt)
+                kind, name = "field", fm.group(1)
+            exported = bool(name) and name[0].isupper()
+            where = "%s:%d" % (path, new[0])
+            if kind == "doc":
+                limit = cfg["doc_max_lines_exported"] if exported else cfg["doc_max_lines_unexported"]
+                if len(new) > int(limit):
+                    errors.append("%s doc comment on %s adds %d lines (max %d): keep one line saying what it "
+                                  "does" % (where, name, len(new), int(limit)))
+            elif kind == "inline":
+                inline_added += len(new)
+                if len(new) > int(cfg["inline_block_max"]):
+                    errors.append("%s comment block adds %d lines (max %d): say why in one line or drop it"
+                                  % (where, len(new), int(cfg["inline_block_max"])))
+            for n in new:
+                body = re.sub(r"^\s*(//|/\*|\*/|\*)\s?", "", lines[n - 1]).strip()
+                for rx, why in NARRATION:
+                    if rx.search(body):
+                        errors.append("%s:%d comment %s: %r" % (path, n, why, body[:80]))
+                        break
+        i = j + 1
+    return errors, inline_added, code_added
+
+
+TEST_FUNC = re.compile(r"^\s*func\s+((Test|Benchmark|Fuzz|Example)\w*)\s*\(")
+GINKGO = re.compile(r"\b(It|Entry|Describe|Context|When|DescribeTable|Specify)\(\s*\"([^\"]+)\"")
+SKIPS = re.compile(r"\bt\.Skip(f|Now)?\(|\bSkip\(\"|\b(PIt|XIt|PDescribe|XDescribe|PContext|XContext|PEntry|"
+                   r"XEntry|PWhen|XWhen)\(|\bF(It|Describe|Context|Entry|When)\(|//\s*nolint|\bPending\b")
+ASSERT = re.compile(r"\b(Expect|Eventually|Consistently|Ω)\(|\b(assert|require)\.\w+\(|"
+                    r"\bt\.(Error|Errorf|Fatal|Fatalf)\(|\bcmp\.Diff\(")
+LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|\b\d+(\.\d+)?\b')
+
+
+def integrity(tree):
+    errors, warnings = [], []
+    allowed = os.path.exists(os.path.join(tree.state, "allow", "test-deletion"))
+    removed_names, added_names = set(), set()
+    for rel, status in sorted(tree.changes.items()):
+        is_test = rel.endswith("_test.go")
+        if "/testdata/" in "/" + rel and status == "D":
+            (warnings if allowed else errors).append("%s: testdata file deleted" % rel)
+            continue
+        if not is_test:
+            continue
+        if status == "D":
+            base_lines = tree.base_text(rel).splitlines()
+            for ln in base_lines:
+                m = TEST_FUNC.match(ln)
+                if m:
+                    removed_names.add(m.group(1))
+                for g in GINKGO.finditer(ln):
+                    removed_names.add(g.group(2))
+            continue
+        added, removed = tree.added_lines(rel)
+        text = _read(os.path.join(tree.top, rel)).splitlines()
+        added_text = [text[n - 1] for n in sorted(added) if 0 < n <= len(text)]
+        for ln in removed:
+            m = TEST_FUNC.match(ln)
+            if m:
+                removed_names.add(m.group(1))
+            for g in GINKGO.finditer(ln):
+                removed_names.add(g.group(2))
+        for ln in added_text:
+            m = TEST_FUNC.match(ln)
+            if m:
+                added_names.add(m.group(1))
+            for g in GINKGO.finditer(ln):
+                added_names.add(g.group(2))
+            if SKIPS.search(ln):
+                errors.append("%s: adds a skip, focus, pending marker or nolint: %s" % (rel, ln.strip()[:80]))
+        a_add = sum(len(ASSERT.findall(ln)) for ln in added_text)
+        a_rem = sum(len(ASSERT.findall(ln)) for ln in removed)
+        if a_rem > a_add:
+            (warnings if allowed else errors).append(
+                "%s: %d fewer assertions than before (%d removed, %d added)" % (rel, a_rem - a_add, a_rem, a_add))
+        rem_shapes = {}
+        for ln in removed:
+            if ASSERT.search(ln):
+                rem_shapes.setdefault(LITERAL.sub("#", ln.strip()), set()).add(ln.strip())
+        for ln in added_text:
+            shape = LITERAL.sub("#", ln.strip())
+            if ASSERT.search(ln) and shape in rem_shapes and ln.strip() not in rem_shapes[shape]:
+                warnings.append("%s: expected value changed: %s" % (rel, ln.strip()[:80]))
+    gone = sorted(removed_names - added_names)
+    if gone:
+        (warnings if allowed else errors).append(
+            "tests removed: %s%s" % (", ".join(gone[:8]), " (+%d more)" % (len(gone) - 8) if len(gone) > 8 else ""))
+    summary = "%d deleted, %d skips added" % (len(gone), sum(1 for e in errors if "adds a skip" in e))
+    return Result("test integrity", "agent-gate integrity", 1 if errors else 0, 0.0, summary, errors, warnings)
+
+
+def new_tests(tree):
+    """{rel_test_file: [TestName...]} for Test funcs added since base, plus ginkgo-only files."""
+    funcs, ginkgo = {}, set()
+    on_base = {}  # by package, so a test moved between files isn't new
+    for rel in tree.go_files(include_deleted=True):
+        if rel.endswith("_test.go"):
+            on_base.setdefault(os.path.dirname(rel), set()).update(
+                m.group(1) for m in map(TEST_FUNC.match, tree.base_text(rel).splitlines()) if m)
+    for rel in tree.go_files():
+        if not rel.endswith("_test.go"):
+            continue
+        base_names = on_base[os.path.dirname(rel)]
+        base_specs = set(g.group(2) for l in tree.base_text(rel).splitlines() for g in GINKGO.finditer(l))
+        added, _ = tree.added_lines(rel)
+        text = _read(os.path.join(tree.top, rel)).splitlines()
+        for n in sorted(added):
+            if not 0 < n <= len(text):
+                continue
+            m = TEST_FUNC.match(text[n - 1])
+            if m and m.group(2) == "Test" and m.group(1) not in base_names:
+                funcs.setdefault(rel, []).append(m.group(1))
+            for g in GINKGO.finditer(text[n - 1]):
+                if g.group(1) in ("It", "Entry", "Specify") and g.group(2) not in base_specs:
+                    ginkgo.add(rel)
+    return funcs, ginkgo
+
+
+@contextlib.contextmanager
+def base_worktree(tree):
+    """A scratch worktree at the base commit, locked against other gates that share the base."""
+    root = os.path.join(main_worktree(tree.top), ".worktrees")
+    path = os.path.join(root, "agent-base-" + tree.base[:12])
+    os.makedirs(root, exist_ok=True)
+    common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], tree.top).strip()
+    with open(os.path.join(common, "agent-base-%s.lock" % tree.base[:12]), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.lexists(path):
+            git(["worktree", "add", "--detach", path, tree.base], tree.top)
+        # In a plain directory git would act on the enclosing checkout and discard its edits.
+        top = toplevel(path) if os.path.isdir(path) else None
+        if not top or os.path.realpath(top) != os.path.realpath(path):
+            raise RuntimeError("%s is not a git worktree; move it away so the gate can create its scratch "
+                               "worktree there" % path)
+        reset = [["checkout", "-f", "--detach", tree.base], ["clean", "-fdq"]]
+        for args in reset:
+            git(args, path)
+        try:
+            yield path
+        finally:
+            for args in reset:
+                git(args, path, check=False)
+
+
+def func_spans(text):
+    """[(name, first, last)] line indexes of the top-level funcs in gofmt'd text."""
+    lines, spans, i = text.splitlines(), [], 0
+    while i < len(lines):
+        m = DECL_FUNC.match(lines[i])
+        if m:
+            j = i
+            if not (lines[i].rstrip().endswith("}") and lines[i].count("{") == lines[i].count("}")):
+                while j < len(lines) - 1 and not lines[j].startswith("}"):
+                    j += 1
+            spans.append((m.group(2), i, j))
+            i = j
+        i += 1
+    return spans
+
+
+BUILD_ERROR = re.compile(r"^(\S+_test\.go):(\d+)(?::\d+)?: ", re.M)
+IMPORT_LINE = re.compile(r"""^\s*(import\s+)?([\w.]+\s+)?"[^"]+"\s*(//.*)?$""")
+
+
+def base_statuses(mod, pkg, files, names, timeout):
+    """{test: pass|fail|skip|build} on base; tests that couldn't be measured are left out.
+
+    One test that doesn't compile on base breaks the whole package. So blank each func with a compile error and
+    run again: tests that use a blanked helper fail to compile next, and the rest get a result of their own.
+    """
+    status, pending = {}, set(names)
+    texts = {path: _read(path).splitlines() for path in files}
+    for _ in range(10):
+        code, out, _ = run(["go", "test", "-count=1", "-json", "-vet=off", "-gcflags=-e",
+                            "-run", "^(%s)$" % "|".join(sorted(pending)), pkg], mod, timeout=timeout)
+        text, before, blanked = "", len(status), False
+        for line in out.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                ev = None
+            if not isinstance(ev, dict):
+                text += line + "\n"
+                continue
+            text += ev.get("Output") or ""
+            if ev.get("Test") in pending and ev.get("Action") in ("pass", "fail", "skip"):
+                status[ev["Test"]] = ev["Action"]
+        for name, no in BUILD_ERROR.findall(text) if "[build failed]" in text or "[setup failed]" in text else []:
+            path = next((p for p in texts if os.path.basename(p) == os.path.basename(name)), None)
+            i = int(no) - 1
+            if not path or not 0 <= i < len(texts[path]):
+                continue
+            lines = texts[path]
+            func, lo, hi = next((s for s in func_spans("\n".join(lines)) if s[1] <= i <= s[2]), ("", i, i))
+            if not func and not IMPORT_LINE.match(lines[i]):
+                continue
+            if func in pending:
+                status[func] = "build"
+            lines[lo:hi + 1] = [""] * (hi + 1 - lo)
+            _write(path, "\n".join(lines) + "\n")
+            blanked = True
+        pending -= set(status)
+        if not pending or code == 0 or not (blanked or len(status) > before):
+            break
+    return status
+
+
+def new_spec_names(tree, rels):
+    """Ginkgo It/Entry/Specify texts added in rels since base."""
+    names = []
+    for rel in rels:
+        base_specs = set(g.group(2) for l in tree.base_text(rel).splitlines() for g in GINKGO.finditer(l))
+        added, _ = tree.added_lines(rel)
+        text = _read(os.path.join(tree.top, rel)).splitlines()
+        for n in sorted(added):
+            if 0 < n <= len(text):
+                for g in GINKGO.finditer(text[n - 1]):
+                    if g.group(1) in ("It", "Entry", "Specify") and g.group(2) not in base_specs:
+                        names.append(g.group(2))
+    return sorted(set(names))
+
+
+def go_regex_escape(s):
+    """Escape for Go's RE2, which rejects escapes of non-punctuation such as a space."""
+    return re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", s)
+
+
+def test_value(tree):
+    funcs, ginkgo = new_tests(tree)
+    if not funcs and not ginkgo:
+        return Result("test value", "", 0, 0.0, "no new tests")
+    start = time.time()
+    errors, warnings, report = [], [], []
+    try:
+        with base_worktree(tree) as base:
+            _test_value(tree, base, funcs, ginkgo, errors, warnings, report)
+    except (RuntimeError, OSError) as e:
+        UNSETTLED.append("base worktree")
+        return Result("test value", "", 1, round(time.time() - start, 1), "not measured", ["test value: %s" % e])
+    write_json(os.path.join(tree.gate_dir, "test-value.json"), report)
+    n_fail = sum(1 for r in report if str(r.get("base", "")).startswith("fails"))
+    return Result("test value", "go test (new tests on base)", 1 if errors else 0, round(time.time() - start, 1),
+                  "%d/%d new tests fail on base" % (n_fail, len(report)), errors, warnings)
+
+
+def _test_value(tree, base, funcs, ginkgo, errors, warnings, report):
+    valuable = read_json(os.path.join(tree.gate_dir, "valuable.json"), {}) or {}
+    low_value = errors if tree.cfg["low_value"] == "fail" else warnings
+    timeout = seconds(tree.cfg["test_timeout"])
+    pkgs = {}
+    for rel in set(funcs) | ginkgo:
+        pkgs.setdefault(os.path.dirname(rel), set()).add(rel)
+    for d, rels in sorted(pkgs.items()):
+        ginkgo_rels = sorted(r for r in rels if r in ginkgo)
+        baseline = None
+        if ginkgo_rels:
+            # Run the package on base before the new specs are copied in, so an already-failing package
+            # isn't mistaken for "the new specs fail on base".
+            head_mod = module_root(tree.top, ginkgo_rels[0])
+            base_mod = os.path.join(base, os.path.relpath(head_mod, tree.top)) if head_mod else None
+            if base_mod and os.path.isdir(os.path.join(base, d)) and os.path.exists(os.path.join(base_mod, "go.mod")):
+                baseline = run(["go", "test", "-count=1", "./" + os.path.relpath(os.path.join(base, d), base_mod)],
+                               base_mod, timeout=timeout)[0]
+        for rel in tree.go_files(include_deleted=True):
+            if os.path.dirname(rel) != d or not rel.endswith("_test.go"):
+                continue
+            dst = os.path.join(base, rel)
+            if tree.changes[rel] == "D":
+                if os.path.exists(dst):
+                    os.remove(dst)
+                continue
+            rels.add(rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(os.path.join(tree.top, rel), dst)
+        names = sorted(n for r in rels for n in funcs.get(r, []))
+        head_mod = module_root(tree.top, next(iter(rels)))
+        mod = os.path.join(base, os.path.relpath(head_mod, tree.top)) if head_mod else None
+        if not mod or not os.path.exists(os.path.join(mod, "go.mod")):
+            report += [{"test": n, "pkg": d, "base": "fails (no package on base)"} for n in names]
+            continue
+        pkg = "./" + os.path.relpath(os.path.join(base, d), mod)
+        if ginkgo_rels:
+            specs = new_spec_names(tree, ginkgo_rels)
+            code, out, _ = run(["go", "test", "-v", "-count=1", pkg,
+                                "-ginkgo.focus=" + "|".join(go_regex_escape(s) for s in specs)], mod, timeout=timeout)
+            ran = re.search(r"Ran (\d+) of (\d+) Specs", out)
+            if baseline not in (None, 0):
+                verdict = "inconclusive"
+                warnings.append("%s: the package already fails on the base commit without the new specs, so their "
+                                "value is unknown" % d)
+            elif "[build failed]" in out or "[setup failed]" in out:
+                verdict = "fails on base (build)"
+            elif code != 0:
+                verdict = "fails on base"
+            elif not ran or int(ran.group(1)) == 0:
+                verdict = "inconclusive"
+                warnings.append("%s: no new spec ran on the base commit (focus matched nothing), so their value is "
+                                "unknown" % d)
+            else:
+                verdict = "passes on base"
+                low_value.append("%s: new specs pass on the base commit, so they don't test this change: %s"
+                                 % (d, ", ".join(specs[:5])))
+            report.append({"specs": d, "names": specs, "base": verdict})
+        if not names:
+            continue
+        status = base_statuses(mod, pkg, [os.path.join(base, r) for r in rels], names, timeout)
+        for name in names:
+            entry = {"test": name, "pkg": d}
+            report.append(entry)
+            st = status.get(name)
+            if st == "pass":
+                entry["base"] = "passes on base"
+                if valuable.get(name):
+                    entry["value"] = "kills unique mutants"
+                    continue
+                low_value.append("%s/%s passes on the base commit, so it doesn't test this change. Delete it or "
+                                 "fold it into an existing table test (run `agent-gate mutate` to check whether "
+                                 "it kills a unique mutant)." % (d, name))
+            elif st in ("fail", "build"):
+                entry["base"] = "fails on base" if st == "fail" else "fails on base (build)"
+            else:
+                entry["base"] = "inconclusive"
+                warnings.append("%s/%s has no result on the base commit (skipped, excluded by a build tag, or the "
+                                "package doesn't build there), so its value is unknown" % (d, name))
+
+
+def repo_cmd(tree, name, cmd, cwd):
+    """Run a command from .agent-gate.toml, logging its output to .agent/gate/<name>.log."""
+    if tree.deadline:
+        code, out, secs = run_quick(["bash", "-c", cmd], cwd, tree.deadline)
+        if code is None:
+            return incomplete(tree, name, cmd, secs)
+    else:
+        code, out, secs = run(["bash", "-c", cmd], cwd, timeout=seconds(tree.cfg["test_timeout"]))
+    with open(os.path.join(tree.gate_dir, name + ".log"), "w") as f:
+        f.write(out)
+    tail = [l[:160] for l in out.strip().splitlines() if l.strip()][-6:]
+    errors = []
+    if code:
+        errors = ["%s failed (exit %d): %s" % (name, code, l) for l in tail] or ["%s failed (exit %d)" % (name, code)]
+    return Result(name, cmd, code, secs, "exit %d" % code, errors)
+
+
+def test_cmd(tree, phase):
+    """Results of the tier's own test command from .agent-gate.toml; skipped in the red phase."""
+    name = "test_cmd_fast" if tree.tier == "handoff" else "test_cmd"
+    cmd = str(tree.cfg[name])
+    if phase == "red" and (cmd or tree.cfg["test_cmd"]):
+        return [Result(name, cmd, 0, 0.0, "skipped in the red phase")]
+    if cmd:
+        return [repo_cmd(tree, name, cmd, tree.top)]
+    if tree.tier == "handoff" and tree.cfg["test_cmd"]:
+        return [Result(name, "", 0, 0.0, "tests not run", warnings=[
+            "no test_cmd_fast to run, so only `agent-gate full` runs this repo's tests"])]
+    return []
+
+
+def incomplete(tree, name, cmd, secs):
+    """The result of tests that ran out of handoff_timeout: a warning, because the full tier decides."""
+    return Result(name, cmd, 0, secs, "incomplete", warnings=[
+        "tests incomplete after %s; `agent-gate full` runs them all" % tree.cfg["handoff_timeout"]])
+
+
+def repo_checks(tree, phase):
+    """Results of the repo's checks, CRD compatibility and generate_cmd; none in the red phase or at hand-off."""
+    if phase == "red" or tree.tier == "handoff":
+        return []
+    results = []
+    for i, cmd in enumerate(tree.cfg["checks"], 1):
+        res = repo_cmd(tree, "check-%d" % i, cmd, tree.top)
+        res.summary = cmd
+        results.append(res)
+    results += crd_compat(tree)
+    if tree.cfg["generate_cmd"]:
+        results.append(generated(tree))
+    return results
+
+
+def generated(tree):
+    """Run generate_cmd in a scratch clone holding the working tree's files; fail if it changes any of them."""
+    cmd = str(tree.cfg["generate_cmd"])
+    tmp = tempfile.mkdtemp(prefix="agent-gate-")
+    try:
+        work = os.path.join(tmp, os.path.basename(tree.top))
+        git(["clone", "-q", "--shared", "--no-checkout", tree.top, work], tree.top)
+        for rel in set(git(["ls-files", "-coz", "--exclude-standard"], tree.top).split("\0")):
+            src, dst = os.path.join(tree.top, rel), os.path.join(work, rel)
+            if rel.startswith((".agent/", ".worktrees/")) or not (os.path.isfile(src) or os.path.islink(src)):
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst, follow_symlinks=False)
+        quiet = ["-c", "core.safecrlf=false"]
+        git(quiet + ["add", "-Af"], work)
+        before = git(["write-tree"], work).strip()
+        res = repo_cmd(tree, "generate_cmd", cmd, work)
+        if res.ok:
+            out = git(quiet + ["diff", "--name-only", "--diff-filter=a", "-z", before], work)
+            stale = [p for p in out.split("\0") if p]
+            res.summary = "%d files out of date" % len(stale)
+            if stale:
+                res.errors = ["generated data out of date, run generate_cmd: %s" % ", ".join(stale)]
+        return res
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+CRD_KIND = re.compile(r"""^kind:\s*["']?CustomResourceDefinition["']?\s*(#.*)?$""", re.M)
+
+
+def crd_docs(text):
+    """{(metadata.name, n): document} for the CRDs in a YAML file; n tells apart CRDs with the same or no name."""
+    docs = {}
+    for doc in re.split(r"^---(?=\s|$)", text, flags=re.M):
+        if not CRD_KIND.search(doc):
+            continue
+        meta = re.search(r"^metadata:[ \t]*(?:#.*)?\n((?:[ \t]+.*\n?|#.*\n?|\n)*)", doc, re.M)
+        fields = re.findall(r"^([ \t]+)([^\s#:]+):[ \t]*([^\s#]*)", meta.group(1), re.M) if meta else []
+        name = next((v.strip("\"'") for indent, k, v in fields if k == "name" and indent == fields[0][0]), "")
+        n = 0
+        while (name, n) in docs:
+            n += 1
+        docs[name, n] = doc.strip() + "\n"
+    return docs
+
+
+def crd_compat(tree):
+    """Compare each changed CRD that exists on base with its base version, using crdify; warn about removed ones."""
+    pairs, warnings = [], []
+    for rel, status in sorted(tree.changes.items()):
+        if not rel.endswith((".yaml", ".yml")):
+            continue
+        new = crd_docs(_read(os.path.join(tree.top, rel))) if status != "D" else {}
+        old = crd_docs(tree.base_text(rel))
+        for key, doc in old.items():
+            label = "%s (%s)" % (rel, key[0] or "unnamed CRD") if len(old) > 1 or len(new) > 1 else rel
+            if key not in new:
+                warnings.append("%s: %s is no longer in this file, so its compatibility is unchecked"
+                                % (rel, key[0] or "a CRD"))
+            elif doc != new[key]:
+                pairs.append((label, doc, new[key]))
+    if pairs and not shutil.which("crdify"):
+        warnings.append("crdify not installed, so CRD compatibility is unchecked: %s" % ", ".join(p[0] for p in pairs))
+        pairs = []
+    if not pairs:
+        return [Result("crdify", "", 0, 0.0, "not run", warnings=warnings)] if warnings else []
+    errors, start = [], time.time()
+    for label, old_doc, new_doc in pairs:
+        e, w = crdify(old_doc, new_doc)
+        errors += ["%s: %s" % (label, x) for x in e]
+        warnings += ["%s: %s" % (label, x) for x in w]
+    return [Result("crdify", "crdify <base> <head> -o json", 1 if errors else 0, round(time.time() - start, 1),
+                   "%d CRDs compared" % len(pairs), errors, warnings)]
+
+
+def crdify(old_doc, new_doc):
+    """(errors, warnings) crdify reports for a CRD's base and new versions."""
+    with tempfile.TemporaryDirectory(prefix="agent-gate-") as tmp:
+        urls = []
+        for name, doc in (("old", old_doc), ("new", new_doc)):
+            path = os.path.join(tmp, name + ".yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(doc)
+            urls.append("file://" + urllib.parse.quote(path))
+        old, new = urls
+        code, out, _ = run(["crdify", old, new, "-o", "json"], tmp, timeout=60)
+        try:
+            report = json.loads(out)
+        except ValueError:
+            failure = "crdify failed (exit %d): %s" % (code, out.strip()[-300:])
+            # A base version that crdify can't load either, such as a Helm template, isn't this change's fault.
+            if run(["crdify", old, old, "-o", "json"], tmp, timeout=60)[0]:
+                return [], ["CRD compatibility is unchecked, crdify can't read the base version: " + failure]
+            return [failure], []
+    found = [("", c) for c in report.get("crdValidation") or []]
+    for key in ("sameVersionValidation", "servedVersionValidation"):
+        for v in report.get(key) or []:
+            for p in v.get("propertyComparisons") or []:
+                found += [("%s.%s " % (v["version"], p["property"]), c) for c in p.get("comparisonResults") or []]
+    errors, warnings = [["%s%s: %s" % (where, c["name"], m) for where, c in found for m in c.get(level) or []]
+                        for level in ("errors", "warnings")]
+    if code and not errors:
+        errors = ["crdify failed (exit %d)" % code]
+    return errors, warnings
+
+
+def failing_tests(out):
+    names = re.findall(r"--- FAIL: (\S+)", out)
+    pkgs = re.findall(r"^FAIL\s+(\S+)", out, re.M)
+    lines = []
+    for n in names[:8]:
+        lines.append("test failed: %s" % n)
+    for p in pkgs[:4]:
+        if p not in ("FAIL",):
+            lines.append("package failed: %s" % p)
+    if not lines:
+        tail = [l for l in out.strip().splitlines() if l.strip()][-6:]
+        lines = ["go test: %s" % l[:160] for l in tail]
+    return lines
+
+
+def list_packages(mod):
+    """[(./pkg, imports)] for every package in the module."""
+    code, out, _ = run(["go", "list", "-e", "-f",
+                        "{{.Dir}}|{{join .Imports \",\"}},{{join .TestImports \",\"}},"
+                        "{{join .XTestImports \",\"}}", "./..."], mod, timeout=300)
+    pkgs = []
+    for line in out.splitlines() if code == 0 else []:
+        parts = line.split("|")
+        if len(parts) == 2:
+            rel = os.path.relpath(os.path.realpath(parts[0]), os.path.realpath(mod))
+            pkgs.append(("./" + rel if rel != "." else ".", set(x for x in parts[1].split(",") if x)))
+    return pkgs
+
+
+def importers(mod, pkgs, transitive=False):
+    """Packages in the module that import any of pkgs, which may no longer exist; transitive follows their importers."""
+    m = re.search(r"^module\s+\"?([^\s\"]+)", _read(os.path.join(mod, "go.mod")), re.M)
+    if not m:
+        return set()
+    targets, packages = set(m.group(1) + p[1:] for p in pkgs), list_packages(mod)
+    while True:
+        found = set(p for p, imps in packages if imps & targets)
+        reached = targets | set(m.group(1) + p[1:] for p in found)
+        if not transitive or reached == targets:
+            return found
+        targets = reached
+
+
+GO_TEST_RUN = re.compile(r"""\bgo\s+test\b[^;&|]*?\s--?(?:test\.)?run[=\s]\s*("[^"]*"|'[^']*'|[^\s;&|]+)""")
+
+
+def unrun_tests(check, out):
+    """Tests that a `go test -run` check names but that have no pass in its -v output."""
+    if not re.search(r"^(ok\s|---|===)|no test files|\"Action\":", out, re.M):
+        return []  # the check filters its output, so there is nothing to match
+    passed = set(re.findall(r"--- PASS: ([^\s/]+)", out))
+    missing = []
+    for raw in GO_TEST_RUN.findall(check):
+        pat = raw.strip("\"'").split("/")[0]
+        whole = re.match(r"^\^?\(?([^()]*)\)?\$?$", pat)
+        for name in whole.group(1).split("|") if whole else [pat]:
+            name = name.strip("^$")
+            if not name or "$" in name:
+                continue
+            try:
+                hit = any(re.search(name, p) for p in passed)
+            except re.error:
+                continue
+            if not hit:
+                missing.append(name)
+    return missing
+
+
+def spec_results(tree, phase):
+    sd = tree.spec_dir()
+    if not sd:
+        return []
+    results = []
+    problems = spec_check(sd)
+    approved = read_json(os.path.join(sd, ".approved"))
+    if approved and approved.get("hash") != spec_hash(sd):
+        problems.append("spec changed after approval: %s (ask the user to re-approve)" % sd)
+    if problems:
+        results.append(Result("spec", "agent-gate spec check", 1, 0.0, "spec problems", problems))
+        return results
+    if phase == "red":
+        return results
+    path = os.path.join(sd, "acceptance.json")
+    entries = read_json(path, []) or []
+    errors, passed, start = [], 0, time.time()
+    for e in entries:
+        check = e.get("check", "false")
+        env = dict(os.environ)
+        if GO_TEST_RUN.search(check):
+            env["GOFLAGS"] = (env.get("GOFLAGS", "") + " -v").strip()
+        code, out, secs = run(["bash", "-c", check], tree.top, timeout=seconds(tree.cfg["test_timeout"]), env=env)
+        missing = unrun_tests(check, out) if code == 0 else []
+        e["passes"] = code == 0 and not missing
+        e["evidence"] = {"exit": code, "seconds": secs, "sha": tree.head, "at": now()}
+        if e["passes"]:
+            passed += 1
+        elif missing:
+            errors.append("%s acceptance check ran no passing test matching %s: %s"
+                          % (e.get("id"), ", ".join(missing), check))
+        else:
+            errors.append("%s acceptance check failed (exit %d): %s" % (e.get("id"), code, e.get("check")))
+    write_json(path, entries)
+    results.append(Result("acceptance", "%d checks from %s" % (len(entries), os.path.basename(sd)),
+                          1 if errors else 0, round(time.time() - start, 1),
+                          "%d/%d pass" % (passed, len(entries)), errors))
+    return results
+
+
+def acceptance(tree, phase):
+    """Run the spec's acceptance checks; none at hand-off."""
+    return [r for r in spec_results(tree, phase) if r.name == "acceptance"] if tree.tier != "handoff" else []
+
+
+# ------------------------------------------------------------------- specs
+
+REQ = re.compile(r"^### Requirement:\s*(REQ-[A-Za-z0-9][A-Za-z0-9-]*)\b\s*(.*)$")
+SECTION = re.compile(r"^## (ADDED|MODIFIED|REMOVED|RENAMED) Requirements\s*$")
+SCENARIO = re.compile(r"^#### Scenario:\s*(.+)$")
+
+
+def parse_delta(text):
+    reqs, op, cur, scen = [], None, None, None
+    for line in text.splitlines():
+        m = SECTION.match(line)
+        if m:
+            op, cur, scen = m.group(1), None, None
+            continue
+        m = REQ.match(line)
+        if m:
+            cur = {"id": m.group(1), "title": m.group(2).strip(), "op": op, "body": "", "scenarios": []}
+            reqs.append(cur)
+            scen = None
+            continue
+        if cur is None:
+            continue
+        m = SCENARIO.match(line)
+        if m:
+            scen = {"name": m.group(1).strip(), "when": False, "then": False}
+            cur["scenarios"].append(scen)
+            continue
+        if scen is not None:
+            if re.match(r"^\s*-\s*\*\*WHEN\*\*", line):
+                scen["when"] = True
+            if re.match(r"^\s*-\s*\*\*THEN\*\*", line):
+                scen["then"] = True
+        else:
+            cur["body"] += line + "\n"
+    return reqs
+
+
+def spec_check(sd):
+    problems = []
+    for n in ("proposal.md", "delta.md", "tasks.md", "acceptance.json"):
+        if not os.path.exists(os.path.join(sd, n)):
+            problems.append("%s: missing %s" % (sd, n))
+    if problems:
+        return problems
+    proposal = _read(os.path.join(sd, "proposal.md"))
+    for h in ("Why", "What Changes", "Non-goals", "Stop condition"):
+        if not re.search(r"^## %s\s*$" % re.escape(h), proposal, re.M | re.I):
+            problems.append("proposal.md: missing '## %s'" % h)
+    if not re.search(r"^\s*- \[[ xX]\] ", _read(os.path.join(sd, "tasks.md")), re.M):
+        problems.append("tasks.md: no checkbox tasks")
+    reqs = parse_delta(_read(os.path.join(sd, "delta.md")))
+    if not reqs:
+        problems.append("delta.md: no '### Requirement: REQ-...' headings under '## ADDED|MODIFIED|REMOVED "
+                        "Requirements'")
+    seen = set()
+    for r in reqs:
+        if r["id"] in seen:
+            problems.append("delta.md: duplicate %s" % r["id"])
+        seen.add(r["id"])
+        if r["op"] is None:
+            problems.append("delta.md: %s is not under an ADDED/MODIFIED/REMOVED section" % r["id"])
+        if r["op"] in ("ADDED", "MODIFIED"):
+            if not re.search(r"\b(SHALL|MUST)\b", r["body"]):
+                problems.append("delta.md: %s has no SHALL/MUST statement" % r["id"])
+            if not r["scenarios"]:
+                problems.append("delta.md: %s has no '#### Scenario:'" % r["id"])
+            for s in r["scenarios"]:
+                if not (s["when"] and s["then"]):
+                    problems.append("delta.md: %s scenario %r needs **WHEN** and **THEN** bullets"
+                                    % (r["id"], s["name"]))
+    entries = read_json(os.path.join(sd, "acceptance.json"))
+    if not isinstance(entries, list):
+        problems.append("acceptance.json: must be a JSON list")
+        return problems
+    need = set(r["id"] for r in reqs if r["op"] in ("ADDED", "MODIFIED"))
+    have = {}
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("id") or not e.get("check"):
+            problems.append("acceptance.json: every entry needs id and check")
+            continue
+        have[e["id"]] = have.get(e["id"], 0) + 1
+    for rid in sorted(need):
+        if have.get(rid, 0) != 1:
+            problems.append("acceptance.json: %s needs exactly one check (has %d)" % (rid, have.get(rid, 0)))
+    for rid in sorted(set(have) - need):
+        problems.append("acceptance.json: %s is not an ADDED/MODIFIED requirement" % rid)
+    return problems
+
+
+def without_results(entry):
+    """An acceptance entry without the fields the gate writes."""
+    return {k: v for k, v in entry.items() if k not in ("passes", "evidence")}
+
+
+def spec_hash(sd):
+    entries = read_json(os.path.join(sd, "acceptance.json"), []) or []
+    norm = [without_results(e) for e in entries if isinstance(e, dict)]
+    return sha256(_read(os.path.join(sd, "proposal.md")), _read(os.path.join(sd, "delta.md")),
+                  json.dumps(norm, sort_keys=True))
+
+
+# --------------------------------------------------------------- the gates
+
+def fast(path):
+    path = os.path.abspath(path)
+    if not path.endswith(".go") or not os.path.exists(path):
+        return []
+    top = toplevel(path)
+    if not top:
+        return []
+    text = _read(path)
+    if is_generated(text):
+        return []
+    tree = Tree(top)
+    rel = os.path.relpath(path, top)
+    errors = []
+    code, out, _ = run(["gofmt", "-l", path], top)
+    if out.strip():
+        errors.append("%s: not gofmt-formatted (run gofmt -w)" % rel)
+    mod = module_root(top, rel)
+    if mod:
+        pkg = "./" + os.path.relpath(os.path.dirname(path), mod)
+        code, out, _ = run(["go", "vet", pkg], mod, timeout=300)
+        if code != 0:
+            errors += ["vet: " + l for l in out.strip().splitlines() if l.strip() and not l.startswith("#")][:8]
+    added, _ = tree.added_lines(rel)
+    cerr, inline, codeadd = comment_findings(rel, text, added, tree.cfg)
+    errors += cerr
+    if inline >= int(tree.cfg["comment_min_lines"]) and inline > float(tree.cfg["comment_density"]) * max(codeadd, 1):
+        errors.append("%s: %d added comment lines for %d added code lines; trim to the few that say why"
+                      % (rel, inline, codeadd))
+    return errors
+
+
+def run_tier(top, tier="full", from_hook=False, ci_base=None):
+    """Run the handoff, full or ci tier on top, or reuse its verdict. Returns (pass, errors, evidence)."""
+    start = time.time()
+    tree, content = prepare(top, tier, from_hook, ci_base)
+    if not tree.changes:
+        # A hook leaves no state in a repo that never ran the gate.
+        if not from_hook or os.path.exists(tree.evidence_path):
+            evidence(tree, [Result("gate", "", 0, 0.0, "no changes")], True)
+        return True, [], None
+    cached = reuse(tree)
+    if cached:
+        log_run(tree, start, 0.0, cached, True)
+        return cached["pass"], cached["errors"], cached
+    with slot(tree) as waited:
+        if waited:
+            # The files or the phase may be different by now, and the run this one waited for may have covered them.
+            tree, content = prepare(top, tier, from_hook, ci_base)
+            cached = reuse(tree)
+        if cached:
+            log_run(tree, start, waited, cached, True)
+            return cached["pass"], cached["errors"], cached
+        del UNSETTLED[:]
+        results = checks(tree)
+        # A verdict is only about inputs that were the same from start to end.
+        after, after_content = prepare(top, tier, from_hook, ci_base) if tier != "ci" else (tree, content)
+    changed = after.key != tree.key
+    if changed:
+        UNSETTLED.append("changed inputs")
+        if tier == "full":
+            names = (git(["diff", "--name-only", content, after_content], top) or "").split("\n")[:-1]
+            results.append(Result("inputs", "", 1, 0.0, "", [
+                "files changed while the gate ran: %s; run it again when nothing edits them, and have git ignore files "
+                "the checks write" % ", ".join(names[:5]) if names else
+                "the phase, base, settings, spec or tools changed while the gate ran; run it again"]))
+    ok = all(r.ok for r in results)
+    ev = evidence(tree, results, ok)
+    if tier != "ci" and not changed and (ok or not UNSETTLED):
+        write_json(os.path.join(tree.gate_dir, "cache", tree.key + ".json"), ev)
+    log_run(tree, start, waited, ev, False)
+    return ok, ev["errors"], ev
+
+
+def prepare(top, tier, from_hook, ci_base):
+    """The tree to gate with its key set, and the hash of its content."""
+    tree = Tree(top, from_hook, ci_base, tier)
+    os.makedirs(tree.gate_dir, exist_ok=True)
+    try:
+        tree.hash, content = tree.hashes()
+    except (OSError, RuntimeError) as e:
+        # Replace the last verdict, so `report` can't show it for a tree that wasn't gated.
+        tree.hash = None
+        evidence(tree, [Result("tree hash", "git write-tree", 1, 0.0, "", [str(e)])], False)
+        raise
+    tree.key = tree.tree_key(content)
+    return tree, content
+
+
+def reuse(tree):
+    """Bring back the evidence of an earlier run with the same inputs, or None."""
+    ev = read_json(os.path.join(tree.gate_dir, "cache", tree.key + ".json")) if tree.tier != "ci" else None
+    if ev:
+        ev.update(sha=tree.head, tree=tree.hash)
+        write_json(tree.evidence_path, ev)
+    return ev
+
+
+@contextlib.contextmanager
+def slot(tree):
+    """Hold one of the machine's FULL_RUNS slots for a full or ci run, and yield the seconds spent waiting for it."""
+    if os.environ.get("AGENT_GATE_NO_SLOT"):
+        yield 0.0
+        return
+    files, waited = [], 0.0
+    try:
+        if tree.tier != "handoff":
+            slots = os.path.join(os.path.expanduser("~"), ".cache", "agent-gate", "slots")
+            try:
+                os.makedirs(slots, exist_ok=True)
+                files = [open(os.path.join(slots, str(i)), "a") for i in range(FULL_RUNS)]
+            except OSError:
+                pass
+        start = time.time()
+        while files and not any(try_lock(f) for f in files):
+            if not waited:
+                sys.stderr.write("agent-gate: waiting for one of the %d full runs on this machine to end\n" % FULL_RUNS)
+            time.sleep(0.5)
+            waited = round(time.time() - start, 1)
+        # A gate started by a gated command would wait for its own caller.
+        os.environ["AGENT_GATE_NO_SLOT"] = "1"
+        yield waited
+    finally:
+        os.environ.pop("AGENT_GATE_NO_SLOT", None)
+        for f in files:
+            f.close()
+
+
+def try_lock(f):
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def log_run(tree, start, waited, ev, cached):
+    """Append this run to .agent/gate/runs.jsonl."""
+    _write(os.path.join(tree.gate_dir, "runs.jsonl"), json.dumps({
+        "at": now(), "tier": tree.tier, "tree": tree.hash, "seconds": round(time.time() - start, 1),
+        "slot_wait": waited, "cached": cached, "pass": ev["pass"],
+        "failed": [c["name"] for c in ev["checks"] if not c["ok"]]}) + "\n", "a")
+
+
+def checks(tree):
+    """The results of the tier's checks."""
+    top, handoff = tree.top, tree.tier == "handoff"
+    phase = tree.phase()
+    results = []
+    if tree.untrusted:
+        results.append(Result("test_cmd trust", "", 0, 0.0, "hook didn't run this branch's commands", warnings=[
+            "this branch sets %s; run `agent-gate %s` yourself to run it: %s" % (name, tree.tier, cmd[:120])
+            for name, cmd in sorted(tree.untrusted.items())]))
+    gated = tree.gated_files()
+    if not gated:
+        tree.start_clock()
+        results += [r for r in spec_results(tree, "red") if r.name == "spec"]
+        results.append(integrity(tree))
+        repo = test_cmd(tree, phase) + repo_checks(tree, phase)
+        if repo:
+            results += repo
+        else:
+            results.append(Result("gate", "", 0, 0.0, "no gate for this repo type (no Go changes)"))
+        return results + acceptance(tree, phase)
+
+    free = shutil.disk_usage(top).free / 1e9
+    if free < float(tree.cfg["min_free_gb"]):
+        results.append(Result("disk", "df", 1, 0.0, "%.1f GB free" % free,
+                              ["only %.1f GB free (need %s): clean caches or old worktrees before running tests"
+                               % (free, tree.cfg["min_free_gb"])]))
+        UNSETTLED.append("disk")
+        return results
+
+    results += [r for r in spec_results(tree, "red") if r.name == "spec"]
+
+    gofiles = tree.go_files()
+    mods = packages_by_module(top, gated, tree.cfg)
+    vet_errors, vet_secs, vet_cmds = [], 0.0, []
+    for mod, pkgs in sorted(mods.items()):
+        cmd = ["go", "vet"] + sorted(pkgs)
+        code, out, secs = run(cmd, mod, timeout=600)
+        vet_secs += secs
+        vet_cmds.append(" ".join(cmd))
+        if code != 0:
+            vet_errors += ["vet: " + l for l in out.strip().splitlines() if l.strip() and not l.startswith("#")][:10]
+    red_build = phase == "red" and vet_errors and all(re.search(r"_test\.go:\d+", e) for e in vet_errors)
+    if red_build:
+        results.append(Result("build+vet", "; ".join(vet_cmds), 0, vet_secs,
+                              "red: new tests don't compile yet", warnings=vet_errors[:3]))
+        vet_errors = []
+    else:
+        results.append(Result("build+vet", "; ".join(vet_cmds), 1 if vet_errors else 0, vet_secs,
+                              "%d packages" % sum(len(p) for p in mods.values()), vet_errors))
+
+    c_errors, inline, codeadd = [], 0, 0
+    for rel in gofiles:
+        added, _ = tree.added_lines(rel)
+        e, i, c = comment_findings(rel, _read(os.path.join(top, rel)), added, tree.cfg)
+        c_errors += e
+        inline += i
+        codeadd += c
+    if inline >= int(tree.cfg["comment_min_lines"]) and inline > float(tree.cfg["comment_density"]) * max(codeadd, 1):
+        c_errors.append("%d added comment lines for %d added code lines; trim to the few that say why"
+                        % (inline, codeadd))
+    results.append(Result("comments", "agent-gate comments", 1 if c_errors else 0, 0.0,
+                          "%d comment lines / %d code lines added" % (inline, codeadd), c_errors))
+
+    results.append(integrity(tree))
+
+    if vet_errors:
+        return results
+
+    if phase == "red":
+        results += test_cmd(tree, phase)
+    if phase == "red" and red_build:
+        return results
+    if phase == "red":
+        funcs, _ = new_tests(tree)
+        names = sorted(n for v in funcs.values() for n in v)
+        errs = []
+        tree.start_clock()
+        if names:
+            for mod, pkgs in sorted(mods.items()):
+                cmd = ["go", "test", "-v", "-count=1", "-run", "^(%s)$" % "|".join(names)] + sorted(pkgs)
+                code, out, secs = run_quick(cmd, mod, tree.deadline) if handoff else \
+                    run(cmd, mod, timeout=seconds(tree.cfg["test_timeout"]))
+                if code is None:
+                    results.append(incomplete(tree, "red", "go test -run <new tests>", secs))
+                    break
+                passed = [n for n in names if re.search(r"--- PASS: %s\b" % re.escape(n), out)]
+                if passed:
+                    errs.append("red phase: new tests already pass before the change: %s" % ", ".join(passed))
+        results.append(Result("red", "go test -run <new tests>", 1 if errs else 0, 0.0,
+                              "%d new tests fail as expected" % (len(names) - len(errs)), errs))
+        return results
+
+    tree.start_clock()
+    t_errors, t_secs, t_cmds, n_pkgs, late = [], 0.0, [], 0, []
+    for mod, pkgs in sorted(mods.items()):
+        targets = set(pkgs)
+        if tree.cfg["test_importers"]:
+            targets |= importers(mod, pkgs, transitive=not handoff)
+        skip = [re.compile(p) for p in tree.cfg.get("skip_packages") or []]
+        targets = sorted(t for t in targets if not any(s.search(t) for s in skip))
+        n_pkgs += len(targets)
+        # Go only caches test results without -count and -shuffle.
+        flags = [] if handoff else ["-race", "-count=1", "-shuffle=on", "-timeout", str(tree.cfg["test_timeout"])]
+        cmd = ["go", "test"] + flags + targets
+        if handoff:
+            code, out, secs = run_quick(cmd, mod, tree.deadline)
+        else:
+            code, out, secs = run(cmd, mod, timeout=seconds(tree.cfg["test_timeout"]) + 120)
+        t_secs += secs
+        t_cmds.append(" ".join(["go", "test"] + flags[:3]) + " (%d pkgs)" % len(targets))
+        if code is None:
+            late.append(incomplete(tree, "go test", t_cmds[-1], secs))
+            break
+        with open(os.path.join(tree.gate_dir, "test.log"), "a") as f:
+            f.write(out)
+        if code != 0:
+            t_errors += failing_tests(out)
+    results += late if late and not t_errors else [
+        Result("go test" if handoff else "go test -race", "; ".join(t_cmds), 1 if t_errors else 0, t_secs,
+               "%d pkgs" % n_pkgs, t_errors)]
+    results += test_cmd(tree, phase) + repo_checks(tree, phase)
+
+    lint_cfg = [n for n in (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
+                if os.path.exists(os.path.join(top, n))]
+    if tree.cfg["lint"] and lint_cfg and shutil.which("golangci-lint"):
+        l_errors, l_secs = [], 0.0
+        for mod, pkgs in sorted(mods.items()):
+            # Without the flag a second golangci-lint on the machine fails instead of waiting.
+            cmd = ["golangci-lint", "run", "--allow-parallel-runners", "--new-from-rev=" + tree.base]
+            cmd += sorted(p + "/..." if p != "." else "./..." for p in pkgs)
+            code, out, secs = run(cmd, mod, timeout=900)
+            l_secs += secs
+            if code != 0:
+                l_errors += [l for l in out.strip().splitlines() if re.search(r"\.go:\d+", l)][:10] or \
+                    ["golangci-lint exit %d: %s" % (code, out.strip()[-200:])]
+        results.append(Result("golangci-lint", "golangci-lint run --new-from-rev", 1 if l_errors else 0, l_secs,
+                              "new issues only", l_errors))
+
+    if handoff:
+        return results
+    if not t_errors:
+        results.append(test_value(tree))
+    results += acceptance(tree, phase)
+
+    design = os.path.exists(os.path.join(top, "docs", "design.md")) or tree.spec_dir()
+    if design and shutil.which("inquisitor"):
+        out_path = os.path.join(tree.gate_dir, "inquisitor.txt")
+        i_secs, i_err = 0.0, []
+        with open(out_path, "w") as f:
+            for mod, pkgs in sorted(mods.items()):
+                code, out, secs = run(["inquisitor"] + [p + "/..." if p != "." else "./..." for p in sorted(pkgs)],
+                                      mod, timeout=600)
+                i_secs += secs
+                f.write(out)
+                if code != 0:
+                    i_err.append("inquisitor exit %d (see %s)" % (code, os.path.relpath(out_path, top)))
+        results.append(Result("inquisitor", "inquisitor <changed pkgs>", 1 if i_err else 0, i_secs,
+                              "report: " + os.path.relpath(out_path, top), i_err))
+    return results
+
+
+def evidence(tree, results, ok):
+    phase_log = _read(os.path.join(tree.state, "phase.log")).strip().splitlines() if tree.tier != "ci" else []
+    ev = {
+        "gate_version": VERSION, "tier": tree.tier, "key": tree.key, "pass": ok,
+        "sha": tree.head, "tree": tree.hash, "base": tree.base,
+        "at": now(), "phase": tree.phase(), "phase_flips": len(phase_log), "spec": tree.spec_dir(),
+        "dirty": bool(tree.changes), "checks": [r.to_dict() for r in results],
+        "errors": [e for r in results for e in r.errors],
+        "versions": {"go": run(["go", "version"], tree.top)[1].strip(),
+                     "gremlins": gremlins_version() if shutil.which("gremlins") else None},
+    }
+    write_json(tree.evidence_path, ev)
+    return ev
+
+
+def render(ev):
+    if not ev:
+        return "GATE  NOT RUN"
+    lines = ["GATE  %s  %s  sha %s" % ("PASS" if ev["pass"] else "FAIL", ev.get("tier", "unknown tier"), ev["sha"][:7])]
+    for c in ev["checks"]:
+        lines.append("  %-16s exit %-3s %6ss  %s" % (c["name"], c["exit"], c["seconds"], c["summary"]))
+        for e in c["errors"][:5]:
+            lines.append("      ERROR %s" % e)
+        for w in c["warnings"][:3]:
+            lines.append("      WARN  %s" % w)
+    if ev.get("phase_flips", 0) > 2:
+        lines.append("  phase flips: %d (red/green switched more than once)" % ev["phase_flips"])
+    return "\n".join(lines)
+
+
+def final(top):
+    """Whether the last full run passed on exactly what is committed now, as the JSON object `final --json` prints."""
+    ev = read_json(os.path.join(top, ".agent", "evidence.json"))
+    tree = Tree(top)
+    out = {"done": False, "tier": None, "pass": False, "sha": tree.head, "tree": None, "block": render(ev)}
+    if not ev:
+        return dict(out, reason="no full run is recorded; run `agent-gate full`")
+    out.update(tier=ev.get("tier"), **{"pass": bool(ev["pass"])})
+    if ev.get("tier") != "full":
+        return dict(out, reason="the recorded run is %s, not full; run `agent-gate full`" % ev.get("tier", "unlabelled"))
+    if not ev["pass"]:
+        return dict(out, reason="the last full run failed")
+    if not ev["dirty"]:
+        return dict(out, reason="nothing differs from the base, so nothing was checked; set the task's base with "
+                                "`agent-gate task init --base REF`")
+    if "red" in (tree.phase(), ev["phase"]):
+        return dict(out, reason="the task is in the red phase, where full skips most checks")
+    try:
+        out["tree"], content = tree.hashes()
+    except (OSError, RuntimeError) as e:
+        return dict(out, reason=str(e))
+    if tree.tree_key(content) != ev.get("key"):
+        return dict(out, reason="the files, base, settings, spec or tools changed since the last full run")
+    status = git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], top).split("\0")
+    dirty = [e[3:] for e in status if e and not e[3:].startswith((".agent/", ".worktrees/"))]
+    written = tree.written_paths()
+    dirty = [p for p in dirty if p not in written or not only_results(tree, p)]
+    # git status doesn't show an ignored acceptance.json, so a committed spec's is compared either way.
+    if written and git(["cat-file", "-e", "HEAD:" + os.path.join(os.path.dirname(written[0]), "proposal.md")], top,
+                       check=False) is not None and written[0] not in dirty and not only_results(tree, written[0]):
+        dirty.append(written[0])
+    if dirty:
+        return dict(out, reason="uncommitted changes: %s" % ", ".join(dirty[:5]))
+    return dict(out, done=True, reason="", block=render(dict(ev, sha=tree.head)))
+
+
+def only_results(tree, path):
+    """Whether path is the .shipped marker, or an acceptance.json that differs from HEAD's only in the gate's results."""
+    if os.path.basename(path) == ".shipped":
+        return True
+    try:
+        texts = _read(os.path.join(tree.top, path)), git(["show", "HEAD:" + path], tree.top, check=False) or ""
+        here, there = [[without_results(e) for e in json.loads(t)] for t in texts]
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return here == there
+
+
+# ------------------------------------------------------------------ mutate
+
+def mutate(top):
+    tree = Tree(top)
+    if not shutil.which("gremlins"):
+        print("mutate skipped: gremlins not installed (go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.2)")
+        return 3
+    mods = packages_by_module(top, [f for f in tree.go_files() if not f.endswith("_test.go")], tree.cfg)
+    budget = seconds(tree.cfg["mutate_timeout"])
+    survivors, killed_total, report, failed = [], 0, {}, []
+    for mod, pkgs in sorted(mods.items()):
+        for pkg in sorted(pkgs):
+            res = _gremlins(mod, pkg, tree.base, budget)
+            if res is None:
+                print("mutate: gremlins failed on %s" % pkg)
+                failed.append(pkg)
+                continue
+            killed_total += res["killed"]
+            survivors += ["%s %s" % (pkg, s) for s in res["survived"]]
+            report[pkg] = res
+    flagged = [r for r in (read_json(os.path.join(tree.gate_dir, "test-value.json"), []) or [])
+               if r.get("test") and r.get("base") == "passes on base"]
+    valuable = read_json(os.path.join(tree.gate_dir, "valuable.json"), {}) or {}
+    for r in flagged:
+        rel_dir = r["pkg"]
+        test_files = [f for f in tree.go_files() if f.endswith("_test.go") and os.path.dirname(f) == rel_dir]
+        mod = module_root(top, test_files[0]) if test_files else None
+        if not mod:
+            continue
+        pkg = "./" + os.path.relpath(os.path.join(top, rel_dir), mod)
+        with_t = report.get(pkg) or _gremlins(mod, pkg, tree.base, budget)
+        without = _without_test(tree, mod, pkg, test_files, r["test"], budget)
+        if with_t is None or without is None:
+            print("mutate: %s inconclusive: gremlins couldn't measure %s" % (r["test"], pkg))
+        elif with_t["killed"] > without["killed"]:
+            valuable[r["test"]] = {"unique_kills": with_t["killed"] - without["killed"], "at": now()}
+            print("mutate: %s kills %d mutants no other test kills; it stays"
+                  % (r["test"], with_t["killed"] - without["killed"]))
+        else:
+            print("mutate: %s kills no unique mutant; delete it or fold it into a table test" % r["test"])
+    write_json(os.path.join(tree.gate_dir, "valuable.json"), valuable)
+    write_json(os.path.join(tree.gate_dir, "mutate.json"),
+               {"packages": report, "failed": failed, "gremlins": gremlins_version()})
+    print("mutate: %d killed, %d survived (gremlins %s)" % (killed_total, len(survivors), gremlins_version()))
+    for s in survivors[:20]:
+        print("  SURVIVED %s" % s)
+    if survivors:
+        return 1
+    if failed:
+        # Nothing survived only because nothing was measured in some packages: that is not a pass.
+        print("mutate: INCONCLUSIVE: gremlins failed on %d of %d packages: %s"
+              % (len(failed), len(failed) + len(report), ", ".join(failed)))
+        return 3
+    return 0
+
+
+def gremlins_version():
+    # `go install` builds report "dev" from --version, so read the module version from the binary.
+    code, out, _ = run(["go", "version", "-m", shutil.which("gremlins") or "gremlins"], os.getcwd(), timeout=30)
+    m = re.search(r"^\s*mod\s+github\.com/go-gremlins/gremlins\s+(v\S+)", out or "", re.M)
+    return m.group(1) if code == 0 and m else "unknown"
+
+
+def _gremlins(mod, pkg, base, budget):
+    out_file = os.path.join(mod, ".agent-gremlins.json")
+    code, out, _ = run(["gremlins", "unleash", "--diff", base, "-o", out_file, pkg], mod, timeout=budget)
+    data = read_json(out_file)
+    try:
+        os.remove(out_file)
+    except OSError:
+        pass
+    if data is None:
+        return None
+    killed, survived = 0, []
+    for f in data.get("files", []):
+        for m in f.get("mutations", []):
+            st = str(m.get("status", "")).upper()
+            if st == "KILLED":
+                killed += 1
+            elif st == "LIVED":
+                survived.append("%s:%s %s" % (f.get("file_name"), m.get("line"), m.get("type")))
+    return {"killed": killed, "survived": survived}
+
+
+def _without_test(tree, mod, pkg, test_files, name, budget):
+    backups = {}
+    try:
+        for rel in test_files:
+            path = os.path.join(tree.top, rel)
+            text = _read(path)
+            stripped = remove_func(text, name)
+            if stripped != text:
+                backups[path] = text
+                with open(path, "w") as f:
+                    f.write(stripped)
+        if not backups:
+            return None
+        return _gremlins(mod, pkg, tree.base, budget)
+    finally:
+        for path, text in backups.items():
+            with open(path, "w") as f:
+                f.write(text)
+
+
+def remove_func(text, name):
+    lines = text.splitlines(True)
+    for func, lo, hi in func_spans(text):
+        if func == name:
+            return "".join(lines[:lo] + lines[hi + 1:])
+    return text
+
+
+# ------------------------------------------------------------------- hooks
+
+PATCH_PATH = re.compile(r"^\s*\*\*\* (?:(?:Add|Delete|Update) File|Move to): (.+?)\s*$", re.M)
+
+
+def session_file(payload, name):
+    """Path of the file that keeps name's state for the payload's session."""
+    sid = re.sub(r"[^\w-]", "", str(payload.get("session_id") or "nosession"))
+    return os.path.join(os.path.expanduser("~"), ".cache", "agent-gate", "%s-%s" % (name, sid))
+
+
+def hook(kind):
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    if kind == "post-edit":
+        ti = payload.get("tool_input") or {}
+        if payload.get("tool_name") == "apply_patch":
+            cwd = payload.get("cwd") or os.getcwd()
+            paths = sorted({os.path.join(cwd, p) for p in PATCH_PATH.findall(ti.get("command") or "")
+                            if p.endswith(".go")})
+            # Codex's transcript format isn't stable, so the Stop hook reads the session's edits from here.
+            if paths:
+                _write(session_file(payload, "edited"), "".join(p + "\n" for p in paths), "a")
+            return emit([e for p in paths for e in fast(p)], "agent-gate fast")
+        path = ti.get("file_path") or ti.get("notebook_path") or ""
+        errs = fast(path) if path else []
+        return emit(errs, "agent-gate fast")
+    if kind == "result":
+        ti = payload.get("tool_input") or {}
+        wt = ti.get("worktree") if isinstance(ti, dict) else None
+        if not wt or not os.path.isdir(wt):
+            return 0
+        top = toplevel(wt)
+        if not top:
+            return 0
+        if ti.get("blocked") and os.path.exists(os.path.join(top, ".agent", "BLOCKED.md")):
+            return 0
+        tree_state = os.path.join(top, ".agent", "gate")
+        cfg = load_config(top)
+        tier = "full" if cfg["result_tier"] == "full" else "handoff"
+        ok, errs, _ = run_tier(top, tier, from_hook=True)
+        count_path = os.path.join(tree_state, "result-fails")
+        if ok:
+            _write(count_path, "0")
+            return 0
+        n = int(_read(count_path) or "0") + 1
+        _write(count_path, str(n))
+        if n > int(cfg["result_cap"]):
+            return 0
+        return emit(errs, "agent-gate %s (fix these before returning your result; attempt %d)" % (tier, n))
+    if kind == "stop":
+        codex = "turn_id" in payload  # only Codex sends it
+        if codex:
+            files = set(_read(session_file(payload, "edited")).splitlines())
+        else:
+            files = edited_files(payload.get("transcript_path"))
+        tops = {t for t in map(toplevel, files) if t}
+        if not tops:
+            return 0
+        count_path = session_file(payload, "stop")
+        all_errs = []
+        for top in sorted(tops):
+            ok, errs, _ = run_tier(top, from_hook=True)
+            all_errs += ["%s: %s" % (os.path.basename(top), e) for e in errs]
+        if not all_errs:
+            _write(count_path, "0")
+            return 0
+        if codex:
+            n, cap = (2 if payload.get("stop_hook_active") else 1), 1
+        else:
+            n = int(_read(count_path) or "0") + 1
+            _write(count_path, str(n))
+            cap = int(load_config(sorted(tops)[0])["stop_cap"])
+        if n > cap:
+            print(json.dumps({"systemMessage": "agent-gate: still failing after %d attempts, stopping anyway:\n%s"
+                              % (cap, "\n".join(all_errs[:MAX_HOOK_LINES]))}))
+            return 0
+        return emit(all_errs, "agent-gate full (attempt %d of %d before stop)" % (n, cap))
+    return 0
+
+
+def edited_files(transcript):
+    if not transcript or not os.path.exists(transcript):
+        return set()
+    files = set()
+    with open(transcript, errors="replace") as f:
+        for line in f:
+            if '"tool_use"' not in line or ".go" not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            content = (o.get("message") or {}).get("content") or []
+            for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and \
+                        c.get("name") in ("Edit", "Write", "MultiEdit"):
+                    p = (c.get("input") or {}).get("file_path", "")
+                    if p.endswith(".go"):
+                        files.add(p)
+    return files
+
+
+def _write(path, text, mode="w"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, mode) as f:
+        f.write(text)
+
+
+def emit(errors, title):
+    if not errors:
+        return 0
+    lines = ["%s:" % title] + ["ERROR %s" % e for e in errors[:MAX_HOOK_LINES - 1]]
+    if len(errors) > MAX_HOOK_LINES - 1:
+        lines.append("(+%d more; run the gate yourself to see them)" % (len(errors) - MAX_HOOK_LINES + 1))
+    sys.stderr.write("\n".join(lines) + "\n")
+    return 2
+
+
+# -------------------------------------------------------------------- main
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="agent-gate", description=__doc__.split("\n")[0])
+    ap.add_argument("-C", dest="dir", default=os.getcwd())
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("fast")
+    p.add_argument("file")
+    sub.add_parser("handoff")
+    sub.add_parser("full")
+    p = sub.add_parser("final")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("ci")
+    p.add_argument("--base", required=True)
+    sub.add_parser("mutate")
+    p = sub.add_parser("report")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("phase")
+    p.add_argument("value", choices=["red", "green", "show", "clear"])
+    p = sub.add_parser("task")
+    p.add_argument("action", choices=["init", "show"])
+    p.add_argument("--base", default="")
+    p.add_argument("--spec", default="")
+    p.add_argument("--slug", default="")
+    p = sub.add_parser("spec")
+    p.add_argument("action", choices=["check", "approve"])
+    p.add_argument("path")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("allow")
+    p.add_argument("what", choices=["test-deletion"])
+    p.add_argument("reason")
+    p = sub.add_parser("hook")
+    p.add_argument("kind", choices=["post-edit", "result", "stop"])
+    sub.add_parser("version")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "hook":
+        if os.environ.get("AGENT_HOOKS_OFF") == "1":
+            return 0
+        try:
+            return hook(a.kind)
+        except Exception as e:
+            # The result hook fails closed: a gate that crashes must not let an unchecked result through.
+            # post-edit can't block anything, and a Stop hook that always fails would trap the session.
+            if a.kind == "result":
+                sys.stderr.write("agent-gate hook error, blocking the result: %s (start claude with "
+                                 "AGENT_HOOKS_OFF=1 to bypass while fixing the gate)\n" % e)
+                return 2
+            sys.stderr.write("agent-gate hook error (ignored): %s\n" % e)
+            return 0
+    if a.cmd == "version":
+        print(VERSION)
+        return 0
+    if a.cmd == "spec":
+        sd = os.path.abspath(a.path)
+        problems = spec_check(sd)
+        if a.action == "check" or problems:
+            for pr in problems:
+                print("SPEC  %s" % pr)
+            print("SPEC  %s" % ("ok" if not problems else "%d problems" % len(problems)))
+            return 1 if problems else 0
+        marker = os.path.join(sd, ".approved")
+        if os.path.exists(marker) and not a.force:
+            if read_json(marker, {}).get("hash") == spec_hash(sd):
+                print("SPEC  already approved")
+                return 0
+            print("SPEC  changed since approval; only the user can re-approve (agent-gate spec approve --force)")
+            return 1
+        write_json(marker, {"hash": spec_hash(sd), "at": now()})
+        print("SPEC  approved %s" % sd)
+        return 0
+
+    top = toplevel(os.path.abspath(a.dir))
+    if not top:
+        print("agent-gate: %s is not in a git repository" % a.dir)
+        return 0 if a.cmd in ("handoff", "full", "report") else 1
+    state = os.path.join(top, ".agent")
+    if a.cmd == "fast":
+        errs = fast(a.file)
+        for e in errs:
+            print("ERROR %s" % e)
+        return 1 if errs else 0
+    if a.cmd in ("handoff", "full", "ci"):
+        try:
+            ok, errs, ev = run_tier(top, a.cmd, ci_base=a.base if a.cmd == "ci" else None)
+        except RuntimeError as e:
+            print("GATE  FAIL  %s  %s" % (a.cmd, e))
+            return 1
+        print(render(ev) if ev else "GATE  PASS  %s  (no changes)" % a.cmd)
+        return 0 if ok else 1
+    if a.cmd == "final":
+        out = final(top)
+        print(json.dumps(out, indent=2) if a.json else
+              "%s\nFINAL  %s" % (out["block"], "ok" if out["done"] else "NOT DONE  " + out["reason"]))
+        return 0 if out["done"] else 1
+    if a.cmd == "report":
+        ev = read_json(os.path.join(state, "evidence.json"))
+        if a.json:
+            print(json.dumps(ev or {"pass": False, "checks": []}, indent=2))
+        else:
+            print(render(ev))
+        return 0 if ev and ev.get("pass") else 1
+    if a.cmd == "mutate":
+        return mutate(top)
+    if a.cmd == "phase":
+        path = os.path.join(state, "phase")
+        if a.value == "show":
+            print(_read(path).strip() or "(none)")
+            return 0
+        if a.value == "clear":
+            for n in ("phase", "phase.log"):
+                try:
+                    os.remove(os.path.join(state, n))
+                except OSError:
+                    pass
+            return 0
+        if _read(path).strip() != a.value:
+            _write(path, a.value + "\n")
+            with open(os.path.join(state, "phase.log"), "a") as f:
+                f.write("%s %s\n" % (now(), a.value))
+        print("phase %s" % a.value)
+        return 0
+    if a.cmd == "task":
+        path = os.path.join(state, "task.json")
+        if a.action == "show":
+            print(json.dumps(read_json(path, {}), indent=2))
+            return 0
+        task = read_json(path, {}) or {}
+        if a.base:
+            task["base"] = git(["rev-parse", a.base], top).strip()
+        elif not task.get("base"):
+            task["base"] = Tree(top).base
+        if a.spec:
+            task["spec"] = os.path.abspath(a.spec)
+        if a.slug:
+            task["slug"] = a.slug
+        task["worktree"] = top
+        write_json(path, task)
+        print(json.dumps(task, indent=2))
+        return 0
+    if a.cmd == "allow":
+        _write(os.path.join(state, "allow", a.what), "%s %s\n" % (now(), a.reason))
+        print("allowed %s: %s" % (a.what, a.reason))
+        return 0
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
