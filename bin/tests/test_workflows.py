@@ -366,9 +366,10 @@ class WorkflowTest(unittest.TestCase):
                 if not failed:
                     self.assertEqual(result["failed_lanes"], [])
                     self.assertNotIn("FAILED", result["text"])
-        schemas = {c["label"]: c.get("schema") for c in self.play("spec", "x", clean)["calls"]}
+        calls = {c["label"]: c for c in self.play("spec", "x", clean)["calls"]}
         for label in ("draft: codex", "attack: codex"):
-            self.assertIn("error", schemas[label]["properties"])
+            self.assertEqual(calls[label].get("agentType"), "codex")
+            self.assertIn("error", calls[label]["schema"]["properties"])
 
     def test_research_reports_dropped_gaps_and_lanes(self):
         claims = {"claims": [{"claim": "c"}], "gaps": []}
