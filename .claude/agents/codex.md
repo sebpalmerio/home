@@ -10,12 +10,12 @@ Your instructions give you a profile, a directory, a schema name, a lane label a
 those in:
 
 ```
-p="$(mktemp -t codex-prompt)"; out="$(mktemp -t codex-out).json"
+p="$(mktemp "${TMPDIR:-/tmp}/codex-prompt.XXXXXX")"; out="$(mktemp "${TMPDIR:-/tmp}/codex-out.XXXXXX")"
 cat > "$p" <<'PROMPT'
 <prompt, verbatim>
 PROMPT
 run='codex exec -p "$1" -C "$2" --sandbox read-only --ephemeral --approvals-reviewer user --skip-git-repo-check --output-schema "$HOME/.codex/schemas/$3.json" -o "$4" - < "$5"'
-if command -v rex >/dev/null && [ -n "$REX_SERVER" ]; then
+if [ "$(uname)" = Darwin ] && command -v rex >/dev/null && [ -n "$REX_SERVER" ]; then
   rex run --wait --focus=false --label "codex: <lane>" -c "<dir>" -- sh -c "$run" sh <profile> <dir> <schema> "$out" "$p" >/dev/null
 else
   sh -c "$run" sh <profile> <dir> <schema> "$out" "$p"
@@ -23,8 +23,8 @@ fi
 cat "$out"
 ```
 
-Codex's own sandbox can't start inside Claude's sandbox on macOS, so inside Rex the lane runs in a Rex block,
-which closes when Codex finishes. Outside Rex it runs directly.
+Codex's own sandbox can't start inside Claude's sandbox on macOS, so inside Rex on macOS the lane runs in a Rex
+block, which closes when Codex finishes. On Linux, and outside Rex, it runs directly.
 
 Network: only when the profile is `research` and your instructions say `network: on`, replace
 `--sandbox read-only` with `--sandbox workspace-write -c sandbox_workspace_write.network_access=true`. Never enable

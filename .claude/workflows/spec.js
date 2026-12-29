@@ -65,6 +65,20 @@ const FINDINGS = {
   properties: { findings: { type: 'array', items: { type: 'object', properties: { severity: { type: 'string' }, claim: { type: 'string' }, fix: { type: 'string' } }, required: ['severity', 'claim', 'fix'] } }, summary: { type: 'string' } },
   required: ['findings'],
 }
+const ERROR = { type: 'string', description: 'why Codex could not run; leave it out if it ran' }
+const withError = schema => ({ ...schema, properties: { ...schema.properties, error: ERROR } })
+
+const failedLanes = []
+// Runs a Codex lane. Records a failure and returns null if it throws, returns nothing or reports an error.
+async function codexLane(prompt, opts) {
+  const r = await agent(prompt, { ...opts, agentType: 'codex', schema: withError(opts.schema) })
+    .catch(e => ({ error: String(e && e.message || e) }))
+  if (r && !r.error) return r
+  failedLanes.push({ name: opts.label, error: (r ? r.error : 'returned nothing').replace(/\s+/g, ' ').trim() })
+  return null
+}
+// Returns one FAILED line per failed lane.
+const failures = () => failedLanes.map(f => `\nFAILED  ${f.name}: ${f.error}`).join('')
 
 const DRAFT_RULES = `Write the spec as structured data. Read ${REFS}/draft.md and ${REFS}/format.md and follow them.
 Fields: op is ADDED, MODIFIED or REMOVED. check is the acceptance check. notes holds the assumptions, one line each.`
@@ -82,7 +96,7 @@ phase('Draft')
 const [draftA, draftB] = await parallel([
   () => agent(`${DRAFT_RULES}\n\nRead the context pack ${ctx.pack} and the code it points at in ${ctx.repo}. Draft the spec for: ${ctx.task}. Write no files.`,
     { label: 'draft: claude', phase: 'Draft', schema: SPEC }),
-  () => agent(`profile: plan
+  () => codexLane(`profile: plan
 dir: ${ctx.repo}
 schema: spec
 lane: spec draft ${ctx.slug}
@@ -90,9 +104,9 @@ prompt:
 ${DRAFT_RULES}
 
 Read ${ctx.pack} and the code it points at. Draft the spec for: ${ctx.task}. Write no files.`,
-    { label: 'draft: codex', phase: 'Draft', agentType: 'codex', schema: SPEC }),
+    { label: 'draft: codex', phase: 'Draft', schema: SPEC }),
 ])
-if (!draftA && !draftB) return { text: 'SPEC  failed: both drafts came back empty' }
+if (!draftA && !draftB) return { text: `SPEC  failed: both drafts came back empty${failures()}`, failed_lanes: failedLanes }
 
 phase('Judge')
 const merged = await agent(`Merge two independent spec drafts into one. Read ${RUBRIC} and score each draft against its checklist first (boundaries explicit and falsifiable, every abstraction earns its place, names, no filler).
@@ -106,7 +120,7 @@ ${JSON.stringify(draftB, null, 1)}`,
   { label: 'judge', phase: 'Judge', schema: SPEC, effort: 'high' })
 
 phase('Attack')
-const attack = await agent(`profile: review
+const attack = await codexLane(`profile: review
 dir: ${ctx.repo}
 schema: findings
 lane: spec attack ${ctx.slug}
@@ -115,7 +129,7 @@ Read ${REFS}/attack.md and follow it, but only report the problems. Read ${ctx.p
 For each, set file "delta.md", line 0, and repro to the wrong implementation that would pass.
 Spec:
 ${JSON.stringify(merged, null, 1)}`,
-  { label: 'attack: codex', phase: 'Attack', agentType: 'codex', schema: FINDINGS })
+  { label: 'attack: codex', phase: 'Attack', schema: FINDINGS })
 const attacks = (attack && attack.findings || []).filter(f => f.severity !== 'nit')
 let final = merged
 if (attacks.length) {
@@ -134,4 +148,4 @@ const written = await agent(`Write this spec to ${dir}. Read ${REFS}/block.md an
 Spec:
 ${JSON.stringify(final, null, 1)}`,
   { label: 'write', phase: 'Write', effort: 'low' })
-return { text: written, dir }
+return { text: written + failures(), dir, failed_lanes: failedLanes }

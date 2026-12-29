@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -340,6 +341,35 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual([f["name"] for f in result["failed_lanes"]], ["verify"] * failed)
                 self.assertEqual("FAILED  verify" in result["text"], bool(failed))
 
+    def test_spec_reports_failed_codex_lanes(self):
+        ctx = {"repo": "/r", "spec_dir": "/specs", "slug": "s", "date": "d", "pack": "/p", "task": "x"}
+        spec = {"proposal": {}, "requirements": [], "tasks": [], "notes": []}
+        clean = {"context": ctx, "draft": spec, "judge": spec, "attack": {"findings": []}, "write": "SPEC  /specs/d-s"}
+        thrown, nothing = {"throw": "lane exploded"}, None
+        bad_draft, bad_attack = dict(spec, error="lane exploded"), {"findings": [], "error": "lane exploded"}
+        for failed in ({}, {"draft: codex": thrown}, {"draft: codex": bad_draft}, {"draft: codex": nothing},
+                       {"attack: codex": thrown}, {"attack: codex": bad_attack}, {"attack: codex": nothing},
+                       {"draft: codex": bad_draft, "attack: codex": thrown},
+                       {"draft: claude": nothing, "draft: codex": bad_draft}):
+            with self.subTest(failed=failed):
+                out = self.play("spec", "x", dict(clean, **failed))
+                result = out["result"]
+                self.assertTrue(result["text"].startswith("SPEC"), result["text"])
+                self.assertEqual("write" in out["labels"], "draft: claude" not in failed)
+                for label, reply in failed.items():
+                    if label == "draft: claude":
+                        continue
+                    lane, = [f for f in result["failed_lanes"] if f["name"] == label]
+                    self.assertTrue(lane["error"])
+                    self.assertIn("lane exploded" if reply else "", lane["error"])
+                    self.assertIn("FAILED  %(name)s: %(error)s" % lane, result["text"])
+                if not failed:
+                    self.assertEqual(result["failed_lanes"], [])
+                    self.assertNotIn("FAILED", result["text"])
+        schemas = {c["label"]: c.get("schema") for c in self.play("spec", "x", clean)["calls"]}
+        for label in ("draft: codex", "attack: codex"):
+            self.assertIn("error", schemas[label]["properties"])
+
     def test_research_reports_dropped_gaps_and_lanes(self):
         claims = {"claims": [{"claim": "c"}], "gaps": []}
         out = self.play("research", "q", {
@@ -389,6 +419,40 @@ class SharedInstructionsTest(unittest.TestCase):
         self.assertEqual(lenses, {k: v.split(", ") for k, v in rows if k != "Change"})
         for lens in {x for v in lenses.values() for x in v} | {"go", "api-compat"}:
             self.assertTrue(os.path.exists(os.path.join(skills, "review", "references", "lenses", lens + ".md")), lens)
+
+
+class CodexRunnerTest(unittest.TestCase):
+    STUBS = {
+        "uname": 'echo "$FAKE_OS"\n',
+        "rex": 'echo rex >> "$LOG"\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n',
+        "codex": 'echo "codex $*" >> "$LOG"\nwhile [ "$1" != -o ]; do shift; done\ncat > "$2"\n',
+    }
+
+    def test_command_runs_codex_directly_except_in_rex_on_macos(self):
+        with open(os.path.join(ROOT, ".claude", "agents", "codex.md")) as f:
+            command = re.search(r"^```\n(.*?)^```$", f.read(), re.S | re.M).group(1)
+        for name, value in (("prompt, verbatim", '{"findings": []}'), ("profile", "review"), ("dir", "/tree"),
+                            ("schema", "findings"), ("lane", "l")):
+            command = command.replace("<%s>" % name, value)
+        for system, server, via_rex in (("Linux", "", False), ("Linux", "s", False), ("Darwin", "", False),
+                                        ("Darwin", "s", True)):
+            with self.subTest(system=system, server=server), tempfile.TemporaryDirectory() as tmp:
+                for name, body in self.STUBS.items():
+                    path = os.path.join(tmp, name)
+                    with open(path, "w") as f:
+                        f.write("#!/bin/sh\n" + body)
+                    os.chmod(path, 0o755)
+                log = os.path.join(tmp, "log")
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], TMPDIR=tmp, HOME=tmp, LOG=log,
+                           FAKE_OS=system, REX_SERVER=server)
+                p = subprocess.run(["bash", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   universal_newlines=True, env=env)
+                self.assertEqual((p.returncode, p.stdout.strip(), p.stderr), (0, '{"findings": []}', ""))
+                with open(log) as f:
+                    calls = f.read().splitlines()
+                self.assertEqual("rex" in calls, via_rex)
+                self.assertRegex(calls[-1], r"^codex exec -p review -C /tree --sandbox read-only .*"
+                                            r"--output-schema %s/\.codex/schemas/findings\.json -o %s/" % (tmp, tmp))
 
 
 if __name__ == "__main__":
